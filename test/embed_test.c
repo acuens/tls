@@ -108,8 +108,9 @@ int main(int argc, char **argv) {
     OK(d[0] == 0xba && d[31] == 0xad, "SHA-256");
     memset(key, 7, sizeof key);
     atls_aead_init(&ae, ATLS_CHACHA20_POLY1305, key, 32);
-    atls_aead_seal(&ae, key, "aad", 3, (const uint8_t *)"embedded", 8, ct, tag);
-    OK(atls_aead_open(&ae, key, "aad", 3, ct, 8, tag, ct) == ATLS_OK && !memcmp(ct, "embedded", 8), "ChaCha20-Poly1305");
+    OK(atls_aead_seal(&ae, key, "aad", 3, (const uint8_t *)"embedded", 8, ct, tag) == ATLS_OK &&
+           atls_aead_open(&ae, key, "aad", 3, ct, 8, tag, ct) == ATLS_OK && !memcmp(ct, "embedded", 8),
+       "ChaCha20-Poly1305");
     atls_x25519_keygen(a, pa), atls_x25519_keygen(b, pb);
     OK(atls_x25519(s1, a, pb) == ATLS_OK && atls_x25519(s2, b, pa) == ATLS_OK && !memcmp(s1, s2, 32), "X25519");
     atls_mlkem768_keygen(ek, dk);

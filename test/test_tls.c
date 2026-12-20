@@ -84,6 +84,26 @@ static int test_rng(void *ctx, void *dst, size_t n) {
 
 static uint8_t big[1 << 20], big2[1 << 20], big3[1 << 20];
 
+/* a DER element with a short length around v (v may be at out: wrapped in place) */
+static size_t tlv(uint8_t *out, unsigned tag, const void *v, size_t n) {
+    memmove(out + 2, v, n);
+    out[0] = (uint8_t)tag, out[1] = (uint8_t)n;
+    return n + 2;
+}
+
+static int zeros(const uint8_t *p, size_t n) {
+    while (n--)
+        if (*p++) return 0;
+    return 1;
+}
+
+/* a source that writes part of the output, then fails */
+static int half_rng(void *ctx, void *dst, size_t n) {
+    (void)ctx;
+    memset(dst, 0xa5, n / 2 + 1);
+    return ATLS_ERR_RNG;
+}
+
 /* ------------------------------------------------------------------ hashes, MACs, KDFs */
 
 static void test_hashes(void) {
@@ -168,8 +188,7 @@ static void test_aead(void) {
         size_t kl = unhex(v->key, key), pl = unhex(v->pt, pt), al = unhex(v->aad, aad);
         unhex(v->iv, iv);
         CHECK(atls_aead_init(&a, kl == 16 ? ATLS_AES128_GCM : ATLS_AES256_GCM, key, kl) == ATLS_OK, "GCM init %s", v->name);
-        atls_aead_seal(&a, iv, aad, al, pt, pl, ct, tag);
-        CHECK(eqhex(ct, pl, v->ct) && eqhex(tag, 16, v->tag), "GCM test case %s", v->name);
+        CHECK(atls_aead_seal(&a, iv, aad, al, pt, pl, ct, tag) == ATLS_OK && eqhex(ct, pl, v->ct) && eqhex(tag, 16, v->tag), "GCM test case %s", v->name);
         memcpy(out, ct, pl);
         CHECK(atls_aead_open(&a, iv, aad, al, out, pl, tag, out) == ATLS_OK && !memcmp(out, pt, pl), "GCM open in place %s", v->name);
         memset(out, 0x55, sizeof out);
@@ -180,8 +199,7 @@ static void test_aead(void) {
     unhex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f", key);
     unhex("000000000000004a00000000", iv);
     n = unhex(CHACHA_PT, pt);
-    atls_chacha20(key, iv, 1, pt, ct, n);
-    CHECK(eqhex(ct, n, CHACHA_CT), "ChaCha20 RFC 8439 2.4.2");
+    CHECK(atls_chacha20(key, iv, 1, pt, ct, n) == ATLS_OK && eqhex(ct, n, CHACHA_CT), "ChaCha20 RFC 8439 2.4.2");
     unhex(POLY_KEY, key);
     atls_poly1305(key, "Cryptographic Forum Research Group", 34, tag);
     CHECK(eqhex(tag, 16, POLY_TAG), "Poly1305 RFC 8439 2.5.2");
@@ -193,10 +211,42 @@ static void test_aead(void) {
         unhex(A5_TAG, t5);
         atls_aead_init(&a, ATLS_CHACHA20_POLY1305, key, 32);
         CHECK(atls_aead_open(&a, iv, aad, al, ct, n, t5, out) == ATLS_OK && eqhex(out, n, A5_PT), "ChaCha20-Poly1305 RFC 8439 A.5");
-        atls_aead_seal(&a, iv, aad, al, out, n, pt, tag);
-        CHECK(!memcmp(pt, ct, n) && !memcmp(tag, t5, 16), "ChaCha20-Poly1305 reseal A.5");
+        CHECK(atls_aead_seal(&a, iv, aad, al, out, n, pt, tag) == ATLS_OK && !memcmp(pt, ct, n) && !memcmp(tag, t5, 16), "ChaCha20-Poly1305 reseal A.5");
         aad[0] ^= 1;
         CHECK(atls_aead_open(&a, iv, aad, al, ct, n, t5, out) == ATLS_ERR_VERIFY, "ChaCha20-Poly1305 changed AAD refused");
+    }
+    { /* bounds: the 32-bit ChaCha20 block counter, GCM's and ChaCha20-Poly1305's lengths, PBKDF2's output */
+        memset(out, 0x55, sizeof out);
+        CHECK(atls_chacha20(key, iv, 0xffffffffu, pt, ct, 64) == ATLS_OK, "ChaCha20 counter 0xffffffff, 64 bytes: the last block");
+        CHECK(atls_chacha20(key, iv, 0xffffffffu, pt, out, 65) == ATLS_ERR_LIMIT && out[0] == 0x55, "ChaCha20 counter 0xffffffff, 65 bytes: refused, out untouched");
+        CHECK(atls_chacha20(NULL, iv, 1, pt, ct, 1) == ATLS_ERR_ARG && atls_chacha20(key, iv, 1, NULL, ct, 1) == ATLS_ERR_ARG &&
+                  atls_chacha20(key, iv, 1, NULL, NULL, 0) == ATLS_OK,
+              "ChaCha20 arguments");
+        atls_aead_init(&a, ATLS_AES128_GCM, key, 16);
+        a.alg = 9;
+        CHECK(atls_aead_seal(&a, iv, "", 0, pt, 1, ct, tag) == ATLS_ERR_ARG && atls_aead_open(&a, iv, "", 0, ct, 1, tag, out) == ATLS_ERR_ARG,
+              "AEAD of an unknown algorithm refused");
+#if SIZE_MAX > 0xffffffffu
+        { /* past the bounds: refused before any buffer is touched (NULL buffers here) */
+            static const int gcm[2] = {ATLS_AES128_GCM, ATLS_AES256_GCM};
+            int k;
+            for (k = 0; k < 2; k++) {
+                atls_aead_init(&a, gcm[k], key, k ? 32 : 16);
+                CHECK(atls_aead_seal(&a, iv, NULL, 0, NULL, (size_t)(((uint64_t)1 << 36) - 31), NULL, NULL) == ATLS_ERR_LIMIT &&
+                          atls_aead_open(&a, iv, NULL, 0, NULL, (size_t)(((uint64_t)1 << 36) - 31), NULL, NULL) == ATLS_ERR_LIMIT,
+                      "GCM %d: 2^36 - 31 bytes of text refused", k);
+                CHECK(atls_aead_seal(&a, iv, NULL, (size_t)((uint64_t)1 << 61), NULL, 0, NULL, NULL) == ATLS_ERR_LIMIT &&
+                          atls_aead_open(&a, iv, NULL, (size_t)((uint64_t)1 << 61), NULL, 0, NULL, NULL) == ATLS_ERR_LIMIT,
+                      "GCM %d: 2^61 bytes of AAD refused", k);
+            }
+            atls_aead_init(&a, ATLS_CHACHA20_POLY1305, key, 32);
+            CHECK(atls_aead_seal(&a, iv, NULL, 0, NULL, (size_t)274877906881ull, NULL, NULL) == ATLS_ERR_LIMIT &&
+                      atls_aead_open(&a, iv, NULL, 0, NULL, (size_t)274877906881ull, NULL, NULL) == ATLS_ERR_LIMIT,
+                  "ChaCha20-Poly1305: 274,877,906,881 bytes refused");
+            CHECK(atls_pbkdf2_sha256("p", 1, "s", 1, 1, NULL, (size_t)(0xffffffffull * 32u + 1u)) == ATLS_ERR_LIMIT,
+                  "PBKDF2: more than (2^32 - 1) * 32 bytes refused");
+        }
+#endif
     }
     CHECK(atls_aead_init(&a, ATLS_AES128_GCM, key, 32) == ATLS_ERR_ARG && atls_aead_init(&a, ATLS_CHACHA20_POLY1305, key, 16) == ATLS_ERR_ARG &&
               atls_aead_init(&a, 9, key, 16) == ATLS_ERR_ARG,
@@ -810,6 +860,121 @@ static void test_x509(void) {
             unmk(&tmp), unmk(&nroot);
         }
     }
+    { /* policy extensions are never processed: critical ones refused (RFC 5280 4.2), others pass */
+        static const uint8_t pol_c[] = {0x30, 0x14, 0x06, 0x03, 0x55, 0x1d, 0x20, 0x01, 0x01, 0xff, 0x04, 0x0a,
+                                        0x30, 0x08, 0x30, 0x06, 0x06, 0x04, 0x55, 0x1d, 0x20, 0x00},
+                             pol_n[] = {0x30, 0x11, 0x06, 0x03, 0x55, 0x1d, 0x20, 0x04, 0x0a, 0x30, 0x08, 0x30, 0x06, 0x06, 0x04, 0x55, 0x1d, 0x20, 0x00},
+                             cons_c[] = {0x30, 0x0f, 0x06, 0x03, 0x55, 0x1d, 0x24, 0x01, 0x01, 0xff, 0x04, 0x05, 0x30, 0x03, 0x80, 0x01, 0x00},
+                             inh_c[] = {0x30, 0x0d, 0x06, 0x03, 0x55, 0x1d, 0x36, 0x01, 0x01, 0xff, 0x04, 0x03, 0x02, 0x01, 0x00};
+        struct { const uint8_t *ext; size_t n; int want; const char *what; } pc[] = {
+            {pol_c, sizeof pol_c, ATLS_ERR_CERT_CRITICAL, "critical certificatePolicies"},
+            {cons_c, sizeof cons_c, ATLS_ERR_CERT_CRITICAL, "critical policyConstraints"},
+            {inh_c, sizeof inh_c, ATLS_ERR_CERT_CRITICAL, "critical inhibitAnyPolicy"},
+            {pol_n, sizeof pol_n, ATLS_OK, "non-critical certificatePolicies"}};
+        size_t k;
+        for (k = 0; k < sizeof pc / sizeof *pc; k++) {
+            g = G("policy leaf", &lk, &inter, &ik, 0), g.ext = pc[k].ext, g.ext_len = pc[k].n, mk(&tmp, &g);
+            chain[0] = &tmp, chain[1] = &inter;
+            CHECK(vfy(t, chain, 2, NULL, NOW, 1) == pc[k].want, "%s: %d", pc[k].what, vfy(t, chain, 2, NULL, NOW, 1));
+            unmk(&tmp);
+        }
+    }
+    { /* a self-issued intermediate (a key rollover) is exempt from the root's name constraints; the leaf never is */
+        static const char *const evil[] = {"evil.test"}, *const www[] = {"www.example.com"};
+        atls_trust *t3;
+        cert si;
+        g = G("NC Root", &rk, NULL, &rk, 1), g.nc_dns = "example.com", mk(&nroot, &g);
+        g = G("NC Root", &xk, &nroot, &rk, 1), g.dns = evil, g.n_dns = 1, mk(&si, &g);
+        atls_trust_new(&t3);
+        atls_trust_add_der(t3, nroot.der, nroot.len);
+        g = G("leaf", &lk, &si, &xk, 0), g.dns = www, g.n_dns = 1, mk(&tmp, &g);
+        chain[0] = &tmp, chain[1] = &si;
+        CHECK(vfy(t3, chain, 2, "www.example.com", NOW, 1) == ATLS_OK, "self-issued intermediate outside the constraints: exempt, chain ok");
+        unmk(&tmp);
+        g = G("leaf", &lk, &nroot, &rk, 0), g.dns = evil, g.n_dns = 1, mk(&tmp, &g);
+        chain[0] = &tmp;
+        CHECK(vfy(t3, chain, 1, "evil.test", NOW, 1) == ATLS_ERR_CERT_USAGE, "leaf outside the constraints refused");
+        unmk(&tmp);
+        g = G("NC Root", &lk, &nroot, &rk, 0), g.dns = evil, g.n_dns = 1, mk(&tmp, &g);
+        CHECK(vfy(t3, chain, 1, "evil.test", NOW, 1) == ATLS_ERR_CERT_USAGE, "self-issued leaf outside the constraints refused (no exemption)");
+        unmk(&tmp), unmk(&si), unmk(&nroot);
+        atls_trust_free(t3);
+    }
+    { /* IP subtrees: address and mask, 8 or 32 bytes, checked even when the leaf has no IP name */
+        static const char *const www[] = {"www.example.com"};
+        static const uint8_t ip[32] = {192, 168, 0, 0, 255, 255, 0, 0};
+        static const size_t lens[] = {6, 12, 8};
+        size_t k;
+        for (k = 0; k < 3; k++) {
+            uint8_t d[128], e[64];
+            size_t n, m;
+            atls_trust *t3;
+            n = tlv(d, 0x82, "example.com", 11), n = tlv(d, 0x30, d, n);
+            m = tlv(e, 0x87, ip, lens[k]), m = tlv(e, 0x30, e, m);
+            memcpy(d + n, e, m), n += m;
+            n = tlv(d, 0xa0, d, n), n = tlv(d, 0x30, d, n), n = tlv(d, 0x04, d, n);
+            memmove(d + 8, d, n), memcpy(d, "\x06\x03\x55\x1d\x1e\x01\x01\xff", 8), n += 8;
+            n = tlv(d, 0x30, d, n);
+            g = G("IP NC Root", &rk, NULL, &rk, 1), g.ext = d, g.ext_len = n, mk(&nroot, &g);
+            g = G("leaf", &lk, &nroot, &rk, 0), g.dns = www, g.n_dns = 1, mk(&tmp, &g);
+            atls_trust_new(&t3);
+            atls_trust_add_der(t3, nroot.der, nroot.len);
+            chain[0] = &tmp;
+            CHECK(vfy(t3, chain, 1, "www.example.com", NOW, 1) == (lens[k] == 8 ? ATLS_OK : ATLS_ERR_CERT_USAGE),
+                  "an iPAddress subtree of %u bytes, a leaf with a DNS name only", (unsigned)lens[k]);
+            atls_trust_free(t3);
+            unmk(&tmp), unmk(&nroot);
+        }
+    }
+    { /* AKI: [0] [1] [2] in this order, nothing more (RFC 5280 4.2.1.1) */
+        static const uint8_t name[] = {0x30, 0x0f, 0x31, 0x0d, 0x30, 0x0b, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0c, 0x04, 't', 'e', 's', 't'};
+        static const char *const what[] = {"[0] [1] [2]", "[0] [1] [2] and a NULL after", "[0] twice", "[2] not minimal"};
+        int k;
+        for (k = 0; k < 4; k++) {
+            uint8_t d[160], e[64], keyid[20];
+            size_t n, m;
+            atls_cert *pc = NULL;
+            memset(keyid, 0x42, sizeof keyid);
+            n = tlv(d, 0x80, keyid, 20);
+            if (k == 2) n += tlv(d + n, 0x80, keyid, 20);
+            m = tlv(e, 0xa4, name, sizeof name), m = tlv(e, 0xa1, e, m);
+            memcpy(d + n, e, m), n += m;
+            if (k == 3) memcpy(d + n, "\x82\x02\x00\x01", 4), n += 4;
+            else memcpy(d + n, "\x82\x01\x01", 3), n += 3;
+            if (k == 1) memcpy(d + n, "\x05\x00", 2), n += 2;
+            n = tlv(d, 0x30, d, n), n = tlv(d, 0x04, d, n);
+            memmove(d + 5, d, n), memcpy(d, "\x06\x03\x55\x1d\x23", 5), n += 5;
+            n = tlv(d, 0x30, d, n);
+            g = G("aki", &lk, NULL, &lk, 0), g.ext = d, g.ext_len = n;
+            CHECK(atls_certgen_make(&tmp.der, &tmp.len, &g) == ATLS_OK, "make the AKI certificate");
+            CHECK(atls_x509_parse(&pc, tmp.der, tmp.len) == (k ? ATLS_ERR_DECODE : ATLS_OK), "AKI %s", what[k]);
+            atls_x509_free(pc);
+            atls_free(tmp.der);
+            memset(&tmp, 0, sizeof tmp);
+        }
+    }
+    { /* PKCS#8 / OneAsymmetricKey: [0] attributes, [1] publicKey in version 1 only, nothing more */
+        static const char *const what[] = {"plain", "[0] attributes", "[0] then a NULL", "version 1 with [1] publicKey", "version 0 with [1] publicKey"};
+        static const int want[] = {ATLS_OK, ATLS_OK, ATLS_ERR_DECODE, ATLS_OK, ATLS_ERR_DECODE};
+        int k;
+        for (k = 0; k < 5; k++) {
+            uint8_t d[128], e[40];
+            const uint8_t *ders[1];
+            size_t n, m, lens1[1];
+            atls_identity *id = NULL;
+            memcpy(d, "\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x70", 10), n = 10;
+            if (k == 3) d[2] = 1;
+            m = tlv(e, 0x04, rk.priv, 32), m = tlv(e, 0x04, e, m);
+            memcpy(d + n, e, m), n += m;
+            if (k == 1 || k == 2) memcpy(d + n, "\xa0\x07\x30\x05\x06\x03\x2a\x03\x04", 9), n += 9;
+            if (k == 2) memcpy(d + n, "\x05\x00", 2), n += 2;
+            if (k >= 3) d[n] = 0x81, d[n + 1] = 33, d[n + 2] = 0, memcpy(d + n + 3, rk.pub, 32), n += 35;
+            n = tlv(d, 0x30, d, n);
+            ders[0] = root.der, lens1[0] = root.len;
+            CHECK(atls_identity_new_der(&id, ders, lens1, 1, d, n) == want[k], "PKCS#8 %s", what[k]);
+            atls_identity_free(id);
+        }
+    }
     /* a self-signed leaf trusted directly */
     {
         atls_trust *t3;
@@ -1163,10 +1328,6 @@ static void test_r1_tls(void) {
         }
     }
     /* records the server must refuse: a bad record version, change_cipher_spec floods, alerts */
-    atls_conn_new_server(&sv, &sc);
-    atls_feed_cipher(sv, "\x16\x03\x99\x00\x01\x01", 6, &taken);
-    CHECK(atls_handshake_step(sv) == ATLS_ERR_DECODE, "record version 0x0399 refused");
-    atls_conn_free(sv);
     pair(&cl, &sv, &cc, &sc, "localhost");
     atls_handshake_step(cl);
     move(cl, sv);
@@ -1236,6 +1397,135 @@ static void test_r1_tls(void) {
     CHECK(rc == ATLS_ERR_PROTOCOL && is.alert_sent == 10, "a 33rd KeyUpdate in a row refused: unexpected_message");
     atls_conn_free(cl), atls_conn_free(sv);
     (void)ic;
+}
+
+/* everything a side has to send, into buf */
+static size_t take(atls_conn *c, uint8_t *buf, size_t cap) {
+    size_t n = 0;
+    atls_drain_cipher(c, buf, cap, &n);
+    return n;
+}
+
+static int give(atls_conn *c, const uint8_t *buf, size_t n) {
+    size_t t = 0;
+    return atls_feed_cipher(c, buf, n, &t) == ATLS_OK && t == n;
+}
+
+/* the X25519MLKEM768 share in a ServerHello: after 00 33 04 64 11 ec 04 60 */
+static uint8_t *hybrid_share(uint8_t *p, size_t n) {
+    size_t i;
+    for (i = 0; i + 8 + 1120 <= n; i++)
+        if (!memcmp(p + i, "\x00\x33\x04\x64\x11\xec\x04\x60", 8)) return p + i + 8;
+    return NULL;
+}
+
+static void test_r2_tls(void) {
+    static uint8_t buf[1 << 16];
+    atls_conn *cl, *sv;
+    atls_config cc, sc;
+    atls_info ic, is;
+    uint8_t rd[256];
+    size_t n, got, taken;
+    int rc_c, rc_s, rc, k;
+    cfgs(&cc, &sc);
+    /* RFC 8446 5.1: legacy_record_version ignored for all purposes, in plaintext records both ways */
+    for (k = 0; k < 2; k++) {
+        static const uint8_t ver[2][2] = {{3, 0x99}, {0, 0}};
+        pair(&cl, &sv, &cc, &sc, "localhost");
+        atls_handshake_step(cl);
+        n = take(cl, buf, sizeof buf);
+        buf[1] = ver[k][0], buf[2] = ver[k][1]; /* the ClientHello record */
+        CHECK(give(sv, buf, n), "feed the ClientHello");
+        atls_handshake_step(sv);
+        n = take(sv, buf, sizeof buf);
+        buf[1] = ver[k][0], buf[2] = ver[k][1]; /* the ServerHello record */
+        CHECK(give(cl, buf, n), "feed the server's flight");
+        rc = run(cl, sv, &rc_c, &rc_s);
+        CHECK(rc == 0, "plaintext records of version %02x%02x: ignored, handshake done (%d %d)", ver[k][0], ver[k][1], rc_c, rc_s);
+        CHECK(atls_test_wiped(cl) == 1 && atls_test_wiped(sv) == 1, "handshake done: handshake secrets and key shares wiped, record keys kept");
+        atls_conn_free(cl), atls_conn_free(sv);
+    }
+    /* an encrypted record with its header changed: bad_record_mac; then every secret is gone, the alert still goes out */
+    pair(&cl, &sv, &cc, &sc, "localhost");
+    run(cl, sv, &rc_c, &rc_s);
+    atls_write_plain(cl, "hello", 5, &taken);
+    n = take(cl, buf, sizeof buf);
+    buf[2] ^= 1;
+    give(sv, buf, n);
+    rc = atls_read_plain(sv, rd, sizeof rd, &got);
+    atls_negotiated_info(sv, &is);
+    CHECK(rc == ATLS_ERR_VERIFY && is.alert_sent == 20, "encrypted record header changed: bad_record_mac (%d, alert %d)", rc, is.alert_sent);
+    CHECK(atls_test_wiped(sv) == 3, "after the fatal error: handshake secrets and both record keys wiped");
+    CHECK(atls_write_plain(sv, "x", 1, &taken) == ATLS_ERR_VERIFY && atls_read_plain(sv, rd, sizeof rd, &got) == ATLS_ERR_VERIFY &&
+              atls_key_update(sv, 0) == ATLS_ERR_VERIFY,
+          "after the fatal error: no more reading or writing");
+    n = take(sv, buf, sizeof buf);
+    give(cl, buf, n);
+    rc = atls_read_plain(cl, rd, sizeof rd, &got);
+    atls_negotiated_info(cl, &ic);
+    CHECK(n > 5 && rc == ATLS_ERR_ALERT && ic.alert_received == 20, "the queued alert still reaches the peer, encrypted (%d, alert %d)", rc,
+          ic.alert_received);
+    atls_conn_free(cl), atls_conn_free(sv);
+    /* RFC 8446 5.4: TLSInnerPlaintext at most 16,385 bytes, padding included */
+    {
+        struct { size_t content, pad; int ok; } ip[] = {{16384, 0, 1}, {16380, 4, 1}, {16384, 1, 0}, {100, 16285, 0}};
+        for (k = 0; k < 4; k++) {
+            size_t total = 0;
+            pair(&cl, &sv, &cc, &sc, "localhost");
+            run(cl, sv, &rc_c, &rc_s);
+            if (ip[k].pad) atls_test_set(cl, 128, (uint32_t)ip[k].pad);
+            memset(big, 'p', ip[k].content);
+            atls_write_plain(cl, big, ip[k].content, &taken);
+            move(cl, sv);
+            while ((rc = atls_read_plain(sv, big2, sizeof big2, &got)) == ATLS_OK) total += got;
+            atls_negotiated_info(sv, &is);
+            if (ip[k].ok)
+                CHECK(rc == ATLS_WANT_READ && total == ip[k].content, "inner plaintext %u + 1 + %u padding: accepted", (unsigned)ip[k].content,
+                      (unsigned)ip[k].pad);
+            else
+                CHECK(rc == ATLS_ERR_LIMIT && is.alert_sent == 22, "inner plaintext %u + 1 + %u padding (16,386): record_overflow (%d, alert %d)",
+                      (unsigned)ip[k].content, (unsigned)ip[k].pad, rc, is.alert_sent);
+            atls_conn_free(cl), atls_conn_free(sv);
+        }
+    }
+    /* RFC 10024 4.2: X25519MLKEM768 failures from the peer's share are illegal_parameter, our own internal_error;
+       a changed ML-KEM ciphertext is implicitly rejected: no alert on the share, the keys simply differ */
+    for (k = 0; k < 4; k++) {
+        static const char *const what[] = {"a share one byte short", "an all-zero X25519 share", "our decapsulation key damaged",
+                                           "the ML-KEM ciphertext changed"};
+        static const int want[] = {47, 47, 80, 20};
+        uint8_t *sh;
+        pair(&cl, &sv, &cc, &sc, "localhost");
+        if (k == 0) atls_test_set(sv, 256, 0);
+        if (k == 2) atls_test_set(cl, 1024, 0);
+        atls_handshake_step(cl);
+        move(cl, sv);
+        atls_handshake_step(sv);
+        n = take(sv, buf, sizeof buf);
+        sh = hybrid_share(buf, n);
+        if (k == 1 && sh) memset(sh + 1088, 0, 32);
+        if (k == 3 && sh) sh[100] ^= 1;
+        give(cl, buf, n);
+        run(cl, sv, &rc_c, &rc_s);
+        atls_negotiated_info(cl, &ic);
+        CHECK((k == 0 || sh) && ic.alert_sent == want[k] &&
+                  rc_c == (k == 2 ? ATLS_ERR : k == 3 ? ATLS_ERR_VERIFY : k == 1 ? ATLS_ERR_PROTOCOL : ATLS_ERR_DECODE),
+              "X25519MLKEM768, %s: client %d, alert %d (want %d)", what[k], rc_c, ic.alert_sent, want[k]);
+        atls_conn_free(cl), atls_conn_free(sv);
+    }
+    /* max_handshake: a TLS handshake length has 24 bits */
+    {
+        static const size_t mh[] = {0x1000000u, (size_t)-1, 0xffffffu};
+        for (k = 0; k < 3; k++) {
+            int want = k < 2 ? ATLS_ERR_LIMIT : ATLS_OK, r1, r2;
+            cc.max_handshake = sc.max_handshake = mh[k];
+            cl = sv = NULL;
+            r1 = atls_conn_new_client(&cl, &cc, "localhost"), r2 = atls_conn_new_server(&sv, &sc);
+            CHECK(r1 == want && r2 == want, "max_handshake %lu: %d %d (want %d)", (unsigned long)mh[k], r1, r2, want);
+            atls_conn_free(cl), atls_conn_free(sv);
+        }
+        cc.max_handshake = sc.max_handshake = 0;
+    }
 }
 
 static void test_tls_negative(void) {
@@ -1337,7 +1627,8 @@ static void test_tls_negative(void) {
     cfgs(&cc, &sc);
     pair(&cl, &sv, &cc, &sc, "localhost");
     atls_feed_cipher(sv, "GET / HTTP/1.1\r\n\r\n", 18, &taken);
-    CHECK(atls_handshake_step(sv) == ATLS_ERR_DECODE, "HTTP sent to a TLS server refused");
+    CHECK(atls_handshake_step(sv) == ATLS_ERR_PROTOCOL && (atls_negotiated_info(sv, &is), is.alert_sent == 10),
+          "HTTP sent to a TLS server refused at the record header: unknown content type, unexpected_message (RFC 8446 5)");
     CHECK(atls_write_plain(cl, "x", 1, &taken) == ATLS_ERR_STATE, "write before the handshake refused");
     atls_conn_free(sv);
     atls_conn_new_server(&sv, &sc);
@@ -1359,6 +1650,7 @@ static void test_tls_negative(void) {
     atls_conn_free(cl), atls_conn_free(sv);
     CHECK(atls_conn_new_server(&sv, &cc) == ATLS_ERR_ARG, "server without an identity refused");
     test_r1_tls();
+    test_r2_tls();
     {
         uint16_t bad = 0x1304;
         cc.ciphers = &bad, cc.n_ciphers = 1;
@@ -1623,6 +1915,37 @@ int main(int argc, char **argv) {
         CHECK(atls_drbg_bytes(b, 48) == ATLS_OK && memcmp(a, b, 48), "DRBG: the state moves on");
         CHECK(atls_rng_seed(NULL, 0) == ATLS_OK && atls_drbg_bytes(a, 16) == ATLS_ERR_RNG, "DRBG reset: ATLS_ERR_RNG again");
         CHECK(atls_random(a, 16) == ATLS_OK, "atls_random still takes the OS source");
+    }
+    { /* a source that writes part of its output, then fails: nothing of it stays in a key */
+        static uint8_t ek[ATLS_MLKEM768_EK], dk[ATLS_MLKEM768_DK], ct[ATLS_MLKEM768_CT];
+        uint8_t sk[32], pk[65], ss[32];
+        CHECK(atls_mlkem768_keygen(ek, dk) == ATLS_OK, "ML-KEM key pair");
+        atls_set_rng(half_rng, NULL);
+        memset(sk, 0x11, sizeof sk);
+        CHECK(atls_p256_keygen(sk, pk) == ATLS_ERR_RNG && zeros(sk, sizeof sk), "P-256 keygen with a failing source: ATLS_ERR_RNG, priv all zero");
+        CHECK(atls_mlkem768_keygen(ek, dk) == ATLS_ERR_RNG && atls_mlkem768_encaps(ct, ss, ek) == ATLS_ERR_RNG,
+              "ML-KEM keygen and encaps with a failing source: ATLS_ERR_RNG");
+        atls_set_rng(NULL, NULL);
+    }
+    { /* SHA-512's 128-bit length (FIPS 180-4 5.1.2) across 2^61 and 2^64 bytes, against blocks made by hand */
+        int k, i;
+        for (k = 0; k < 2; k++) {
+            atls_sha512_ctx a, r;
+            uint8_t blk[128], fin[128], da[64], dr[64];
+            memset(&a, 0, sizeof a);
+            atls_sha512_init(&a);
+            a.len = k ? UINT64_MAX - 15 : ((uint64_t)1 << 61) - 16; /* 112 zero bytes in the buffer */
+            atls_sha512_update(&a, "0123456789abcdef", 16);
+            CHECK(a.len_hi == (uint64_t)k && a.len == (k ? 0 : (uint64_t)1 << 61), "SHA-512 length carry %d", k);
+            atls_sha512_final(&a, da);
+            memset(blk, 0, 112), memcpy(blk + 112, "0123456789abcdef", 16);
+            memset(fin, 0, sizeof fin), fin[0] = 0x80, fin[119] = (uint8_t)(k ? 8 : 1); /* bits: 2^64 or 2^67, big-endian over 128 bits */
+            atls_sha512_init(&r);
+            atls_sha512_update(&r, blk, 128);
+            atls_sha512_update(&r, fin, 128);
+            for (i = 0; i < 64; i++) dr[i] = (uint8_t)(r.h[i / 8] >> (56 - 8 * (i % 8)));
+            CHECK(!memcmp(da, dr, 64), "SHA-512 final block with the 128-bit length across 2^%d bytes", k ? 64 : 61);
+        }
     }
     atls_set_rng(test_rng, NULL); /* from here on every run is the same, with every compiler */
     test_hashes();

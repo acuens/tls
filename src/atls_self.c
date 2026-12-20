@@ -90,10 +90,10 @@ static void kat_aead(rep *r) {
     int ok;
     atls_zero(key, 32), atls_zero(iv, 12), atls_zero(pt, 16);
     atls_aead_init(&a, ATLS_AES128_GCM, key, 16);
-    atls_aead_seal(&a, iv, "", 0, pt, 16, ct, tag);
-    ok = hexeq(ct, "0388dace60b6a392f328c2b971b2fe78") && hexeq(tag, "ab6e47d42cec13bdf53a67b21257bddf");
+    ok = atls_aead_seal(&a, iv, "", 0, pt, 16, ct, tag) == ATLS_OK;
+    ok &= hexeq(ct, "0388dace60b6a392f328c2b971b2fe78") && hexeq(tag, "ab6e47d42cec13bdf53a67b21257bddf");
     atls_aead_init(&a, ATLS_AES256_GCM, key, 32);
-    atls_aead_seal(&a, iv, "", 0, pt, 16, ct, tag);
+    ok &= atls_aead_seal(&a, iv, "", 0, pt, 16, ct, tag) == ATLS_OK;
     ok &= hexeq(ct, "cea7403d4d606b6e074ec5d3baf39d18") && hexeq(tag, "d0d1c8a799996bf0265b98b5d48ab919");
     ok &= atls_aead_open(&a, iv, "", 0, ct, 16, tag, pt) == ATLS_OK;
     tag[0] ^= 1;
@@ -103,8 +103,8 @@ static void kat_aead(rep *r) {
     unhex("070000004041424344454647", iv);
     unhex("50515253c0c1c2c3c4c5c6c7", aad);
     atls_aead_init(&a, ATLS_CHACHA20_POLY1305, key, 32);
-    atls_aead_seal(&a, iv, aad, 12, (const uint8_t *)text, 114, ct, tag);
-    ok = hexeq(ct, "d31a8d34648e60db7b86afbc53ef7ec2") && hexeq(tag, "1ae10b594f09e26a7e902ecbd0600691");
+    ok = atls_aead_seal(&a, iv, aad, 12, (const uint8_t *)text, 114, ct, tag) == ATLS_OK;
+    ok &= hexeq(ct, "d31a8d34648e60db7b86afbc53ef7ec2") && hexeq(tag, "1ae10b594f09e26a7e902ecbd0600691");
     ok &= atls_aead_open(&a, iv, aad, 12, ct, 114, tag, pt) == ATLS_OK && !atls_cmp(pt, text, 114);
     line(r, ok, "ChaCha20-Poly1305 (RFC 8439 2.8.2)");
     atls_wipe(&a, sizeof a);

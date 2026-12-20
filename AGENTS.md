@@ -16,9 +16,13 @@ than changing it? Read `skills/acuens-tls/SKILL.md`.
   memory from its own allocator. No other source calls the C library directly; memory goes
   through `atls_alloc` / `atls_free`.
 - **Every global symbol is `atls_*`**; the archive has no `main` (`./build.sh audit binaries`).
-- **Secrets**: compared with `atls_ct_eq`, wiped with `atls_wipe` before memory is freed; no branch
-  and no memory index depends on a secret (AES is bitsliced, the curves swap with masks, ML-KEM
-  never divides). Keep it that way in every change.
+- **Secrets**: compared with `atls_ct_eq`, wiped with `atls_wipe` before memory is freed and on
+  every error path; no branch and no memory index depends on a secret in scalar, field and point
+  arithmetic, table selection or ML-KEM's implicit rejection (AES is bitsliced, the curves swap with
+  masks, ML-KEM never divides). The only loops that repeat on a secret candidate are the standard
+  validity retries: P-256 key generation's rejection sampling into [1, q) (FIPS 186-5) and RFC 6979's
+  retry on k, r or s out of range; they reveal only that a candidate was thrown away. Handshake
+  secrets go when the handshake ends, every key on a fatal error. Keep it that way in every change.
 - **Strict inputs**: DER minimal lengths only, no trailing bytes, bounded depth; TLS lengths
   checked before use; every loop advances; limits (record sizes, handshake message size, chain
   length, signature checks per chain) stay. Refuse SHA-1, MD5, RSA under 2048 bits, TLS below 1.3.
@@ -47,4 +51,5 @@ than changing it? Read `skills/acuens-tls/SKILL.md`.
 ```
 
 Environment: `CC`, `PYTHON`, `FUZZ` (mutations per parser, default 5000), `SANITIZE=0`, `OPENSSL`
-(the openssl for the parity audit), `AUDIT_IDENTITY=0`.
+(the openssl for the parity audit), `NODE` (the node for `test/wasm_host.mjs`), `REQUIRE_WASM=1`
+(`audit wasm` fails without a wasm32 clang; CI and releases set it), `AUDIT_IDENTITY=0`.

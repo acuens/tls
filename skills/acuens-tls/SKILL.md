@@ -42,6 +42,8 @@ acuens-tls --bench --json
 - `verify-cert` checks the chain for a TLS server (extended key usage serverAuth when present).
   The chain file holds the leaf first, the intermediates in any order; at most 10 certificates.
   A leaf that is itself in `--ca` verifies alone.
+- The WebPKI subset of RFC 5280: no policy tree, so a certificate with a critical policy extension
+  fails (`ATLS_ERR_CERT_CRITICAL`); name constraints of DNS and IP subtrees only.
 - Host names follow RFC 6125: case and one trailing dot ignored, `*` only as the whole leftmost
   label matching one label (`*.example.com` matches `a.example.com`, not `example.com` or
   `a.b.example.com`), never `*.com`. IPs (`192.0.2.7`, `2001:db8::7`, `[::1]`) match IP SANs only.
@@ -97,7 +99,7 @@ atls_close_notify(c); /* drain */ atls_conn_free(c);
   (tests only). `atls_negotiated_info` tells the suite, group, peer scheme, ALPN, HelloRetryRequest,
   key updates, tickets and alerts. `atls_key_update(c, 1)` rotates both directions.
 - Primitives: `atls_sha256`, `atls_hash`, `atls_hmac`, `atls_hkdf_*`, `atls_pbkdf2_sha256`,
-  `atls_aead_init/seal/open` (the tag is checked first; out untouched on `ATLS_ERR_VERIFY`),
+  `atls_aead_init/seal/open` (return int; the tag is checked first; out untouched on `ATLS_ERR_VERIFY`; `ATLS_ERR_LIMIT` past the bounds),
   `atls_x25519`, `atls_p256_ecdh`, `atls_mlkem768_*`, `atls_x25519mlkem768_*`, `atls_ed25519_*`,
   `atls_ecdsa_sign/verify` (r || s), `atls_rsa_verify_pss/pkcs1`, `atls_random`, `atls_ct_eq`, `atls_wipe`.
 - One connection per thread at a time; trust stores and identities can be shared read-only.

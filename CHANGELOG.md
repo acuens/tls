@@ -15,7 +15,8 @@ All notable user-facing changes to this project are documented here.
   PKCS #1 v1.5 verification, all checked against FIPS, NIST and RFC vectors.
 - **Strict X.509**: strict DER and PEM bundles, chains from intermediates in any order, validity,
   key usage, extended key usage, name constraints, RFC 6125 wildcards and IP addresses; SHA-1, MD5
-  and RSA under 2048 bits refused.
+  and RSA under 2048 bits refused; the WebPKI subset of RFC 5280 (critical policy extensions
+  refused, no policy tree).
 - **TLS 1.3 without I/O**: bytes in, bytes out (or two callbacks); all three suites, ALPN, SNI,
   client certificates, KeyUpdate, tickets, close_notify; checked byte for byte against the RFC 8448
   traces and in real handshakes with OpenSSL both ways.

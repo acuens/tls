@@ -309,10 +309,12 @@ static void chacha_block(const uint32_t in[16], uint8_t out[64]) {
     atls_wipe(x, sizeof x);
 }
 
-void atls_chacha20(const uint8_t key[32], const uint8_t nonce[12], uint32_t counter, const uint8_t *in, uint8_t *out, size_t n) {
+int atls_chacha20(const uint8_t key[32], const uint8_t nonce[12], uint32_t counter, const uint8_t *in, uint8_t *out, size_t n) {
     uint32_t st[16];
     uint8_t ks[64];
     int i;
+    if (!key || !nonce || (n && (!in || !out))) return ATLS_ERR_ARG;
+    if (atls_above(n, (0x100000000ull - counter) * 64u)) return ATLS_ERR_LIMIT; /* the block counter never wraps */
     st[0] = 0x61707865u, st[1] = 0x3320646eu, st[2] = 0x79622d32u, st[3] = 0x6b206574u;
     for (i = 0; i < 8; i++) st[4 + i] = atls_le32(key + 4 * i);
     st[12] = counter;
@@ -326,6 +328,7 @@ void atls_chacha20(const uint8_t key[32], const uint8_t nonce[12], uint32_t coun
     }
     atls_wipe(st, sizeof st);
     atls_wipe(ks, sizeof ks);
+    return ATLS_OK;
 }
 
 typedef struct poly1305 {
@@ -455,8 +458,17 @@ int atls_aead_init(atls_aead *a, int alg, const uint8_t *key, size_t klen) {
     return ATLS_OK;
 }
 
-void atls_aead_seal(const atls_aead *a, const uint8_t nonce[12], const void *aad, size_t alen, const uint8_t *in, size_t n, uint8_t *out,
-                    uint8_t tag[16]) {
+/* the bounds of each algorithm, checked before any buffer is read or written */
+static int aead_bounds(const atls_aead *a, size_t alen, size_t n) {
+    if (a->alg == ATLS_CHACHA20_POLY1305) return atls_above(n, 274877906880ull) ? ATLS_ERR_LIMIT : ATLS_OK; /* RFC 8439 2.8 */
+    if (a->alg != ATLS_AES128_GCM && a->alg != ATLS_AES256_GCM) return ATLS_ERR_ARG;
+    return atls_above(n, (1ull << 36) - 32u) || atls_above(alen, (1ull << 61) - 1u) ? ATLS_ERR_LIMIT : ATLS_OK; /* SP 800-38D */
+}
+
+int atls_aead_seal(const atls_aead *a, const uint8_t nonce[12], const void *aad, size_t alen, const uint8_t *in, size_t n, uint8_t *out,
+                   uint8_t tag[16]) {
+    int rc = aead_bounds(a, alen, n);
+    if (rc) return rc;
     if (a->alg == ATLS_CHACHA20_POLY1305) {
         atls_chacha20(a->key, nonce, 1, in, out, n);
         chapoly_tag(a->key, nonce, (const uint8_t *)aad, alen, out, n, tag);
@@ -464,12 +476,14 @@ void atls_aead_seal(const atls_aead *a, const uint8_t nonce[12], const void *aad
         gcm_ctr(a, nonce, 2, in, out, n);
         gcm_tag(a, nonce, (const uint8_t *)aad, alen, out, n, tag);
     }
+    return ATLS_OK;
 }
 
 int atls_aead_open(const atls_aead *a, const uint8_t nonce[12], const void *aad, size_t alen, const uint8_t *in, size_t n,
                    const uint8_t tag[16], uint8_t *out) {
     uint8_t t[16];
-    int ok;
+    int ok = aead_bounds(a, alen, n);
+    if (ok) return ok;
     if (a->alg == ATLS_CHACHA20_POLY1305)
         chapoly_tag(a->key, nonce, (const uint8_t *)aad, alen, in, n, t);
     else

@@ -63,6 +63,7 @@ jobs:
       - name: Audit (binaries, source, workflows, privacy, audit wasm)
         env:
           AUDIT_IDENTITY: 0
+          REQUIRE_WASM: 1
         run: ./build.sh audit
 
       - name: The same with Clang

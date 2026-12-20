@@ -186,8 +186,11 @@ static void gen(const ec *c, pt *g) {
 
 static int scalar_ok(const ec *c, const uint8_t *k) { /* 1 <= k < q */
     uint32_t x[EC_MAXL];
+    int ok;
     atls_bn_decode(x, c->n, k, c->sz);
-    return (int)((atls_bn_is_zero(x, c->n) ^ 1) & atls_bn_lt(x, c->q, c->n));
+    ok = (int)((atls_bn_is_zero(x, c->n) ^ 1) & atls_bn_lt(x, c->q, c->n));
+    atls_wipe(x, sizeof x);
+    return ok;
 }
 
 int atls_ec_check_point(int curve, const uint8_t *pub, size_t len) {
@@ -221,10 +224,13 @@ int atls_p256_public(uint8_t pub[65], const uint8_t priv[32]) { return atls_ec_m
 int atls_p256_keygen(uint8_t priv[32], uint8_t pub[65]) {
     ec c;
     int i, rc = ec_load(&c, ATLS_P256);
-    for (i = 0; i < 64 && !rc; i++) { /* rejection sampling: a value outside [1, q) is thrown away */
-        if ((rc = atls_random(priv, 32)) != 0) return rc;
-        if (scalar_ok(&c, priv)) return atls_p256_public(pub, priv);
+    for (i = 0; i < 64 && !rc; i++) { /* rejection sampling (FIPS 186-5 A.2.2): a value outside [1, q) is thrown away */
+        if ((rc = atls_random(priv, 32)) == 0 && scalar_ok(&c, priv)) {
+            if ((rc = atls_p256_public(pub, priv)) == 0) return ATLS_OK;
+            break;
+        }
     }
+    atls_wipe(priv, 32); /* every failure: no candidate, nor part of one, left behind */
     return rc ? rc : ATLS_ERR_RNG;
 }
 

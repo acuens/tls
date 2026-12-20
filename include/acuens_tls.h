@@ -79,15 +79,15 @@ int atls_rng_seed(const void *seed, size_t n);
 #define ATLS_SHAKE128 6
 #define ATLS_SHAKE256 7
 
-typedef struct atls_sha256_ctx {
+typedef struct atls_sha256_ctx { /* FIPS 180-4: messages under 2^61 bytes (2^64 bits) */
     uint32_t h[8];
     uint64_t len;
     uint8_t buf[64];
 } atls_sha256_ctx;
 
-typedef struct atls_sha512_ctx { /* SHA-384 too */
+typedef struct atls_sha512_ctx { /* SHA-384 too; the length in bytes over 128 bits: len_hi, len */
     uint64_t h[8];
-    uint64_t len;
+    uint64_t len, len_hi;
     uint8_t buf[128];
     unsigned outlen;
 } atls_sha512_ctx;
@@ -166,13 +166,16 @@ typedef struct atls_aead { /* bitsliced AES (no table), constant-time GHASH; Cha
 } atls_aead;
 
 int atls_aead_init(atls_aead *a, int alg, const uint8_t *key, size_t klen); /* 16 or 32 bytes */
-/* 12-byte nonce, 16-byte tag; out may be in (in place) */
-void atls_aead_seal(const atls_aead *a, const uint8_t nonce[12], const void *aad, size_t alen, const uint8_t *in, size_t n, uint8_t *out,
-                    uint8_t tag[16]);
+/* 12-byte nonce, 16-byte tag; out may be in (in place). ATLS_ERR_LIMIT past the algorithm's
+ * bounds, before any buffer is touched: GCM text at most 2^36 - 32 bytes and AAD under 2^61 bytes
+ * (SP 800-38D 5.2.1.1); ChaCha20-Poly1305 text at most 274,877,906,880 bytes (RFC 8439 2.8) */
+int atls_aead_seal(const atls_aead *a, const uint8_t nonce[12], const void *aad, size_t alen, const uint8_t *in, size_t n, uint8_t *out,
+                   uint8_t tag[16]);
 /* the tag is checked before anything is decrypted: on ATLS_ERR_VERIFY out is untouched */
 int atls_aead_open(const atls_aead *a, const uint8_t nonce[12], const void *aad, size_t alen, const uint8_t *in, size_t n,
                    const uint8_t tag[16], uint8_t *out);
-void atls_chacha20(const uint8_t key[32], const uint8_t nonce[12], uint32_t counter, const uint8_t *in, uint8_t *out, size_t n);
+/* ATLS_ERR_LIMIT when n needs the 32-bit block counter to wrap: at most (2^32 - counter) * 64 bytes */
+int atls_chacha20(const uint8_t key[32], const uint8_t nonce[12], uint32_t counter, const uint8_t *in, uint8_t *out, size_t n);
 void atls_poly1305(const uint8_t key[32], const void *msg, size_t n, uint8_t tag[16]);
 
 /* ------------------------------------------------------------------ key exchange */
@@ -346,7 +349,7 @@ typedef struct atls_config { /* atls_config_init sets the defaults; what it poin
     const atls_identity *identity; /* server: required; client: for client authentication */
     int verify;               /* ATLS_VERIFY_* */
     int64_t now;              /* seconds since 1970 for certificate checks; 0: the OS clock */
-    size_t max_handshake;     /* largest handshake message accepted (0: 65536) */
+    size_t max_handshake;     /* largest handshake message accepted: 0 for 65,536; at most 16,777,215 (else ATLS_ERR_LIMIT) */
     size_t max_fragment;      /* largest plaintext per record sent (0: 16384; else 64 or more) */
 } atls_config;
 

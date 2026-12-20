@@ -235,10 +235,9 @@ void atls_mlkem768_keygen_internal(uint8_t ek[1184], uint8_t dk[2400], const uin
 int atls_mlkem768_keygen(uint8_t ek[1184], uint8_t dk[2400]) {
     uint8_t dz[64];
     int rc = atls_random(dz, 64);
-    if (rc) return rc;
-    atls_mlkem768_keygen_internal(ek, dk, dz, dz + 32);
-    atls_wipe(dz, sizeof dz);
-    return ATLS_OK;
+    if (!rc) atls_mlkem768_keygen_internal(ek, dk, dz, dz + 32);
+    atls_wipe(dz, sizeof dz); /* a failed source may have written part of it */
+    return rc;
 }
 
 static int ek_ok(const uint8_t ek[1184]) { /* the modulus check: every coefficient below q */
@@ -267,9 +266,8 @@ int atls_mlkem768_encaps_internal(uint8_t ct[1088], uint8_t ss[32], const uint8_
 int atls_mlkem768_encaps(uint8_t ct[1088], uint8_t ss[32], const uint8_t ek[1184]) {
     uint8_t m[32];
     int rc = atls_random(m, 32);
-    if (rc) return rc;
-    rc = atls_mlkem768_encaps_internal(ct, ss, ek, m);
-    atls_wipe(m, sizeof m);
+    if (!rc) rc = atls_mlkem768_encaps_internal(ct, ss, ek, m);
+    atls_wipe(m, sizeof m); /* a failed source may have written part of it */
     return rc;
 }
 

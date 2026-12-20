@@ -73,6 +73,8 @@ int atls_rng_seed(const void *seed, size_t n) {
     return ATLS_OK;
 }
 
+int atls_above(uint64_t v, uint64_t max) { return v > max; }
+
 int atls_drbg_bytes(void *dst, size_t n) {
     atls_sha3_ctx c;
     if (!g_drbg_ready) return ATLS_ERR_RNG;

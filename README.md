@@ -18,7 +18,10 @@ one core serves event loops, threads, WebAssembly hosts and plain blocking callb
   and ChaCha20-Poly1305 (the tag is checked before anything is decrypted); X25519, P-256 ECDH,
   Ed25519 (strict: canonical encodings, S < L), ECDSA P-256 / P-384 (RFC 6979 nonces), RSA-PSS and
   RSA PKCS #1 v1.5 verification (2048 to 4096 bits). Secrets are compared with `atls_ct_eq` and
-  wiped with `atls_wipe`; secret paths have no secret branch and no secret memory index.
+  wiped with `atls_wipe`, on error paths too; secret paths have no secret branch and no secret memory
+  index (beyond the standard rejection sampling of P-256 keys and RFC 6979 nonces). Primitives check
+  their bounds: `atls_aead_seal` / `atls_chacha20` return `ATLS_ERR_LIMIT` past GCM's and ChaCha20's
+  limits, before touching a buffer.
 * **Strict X.509**: DER with minimal lengths only (no indefinite form, no leading zeros, no
   trailing bytes, bounded depth), PEM bundles such as `cacert.pem`, v3 extensions (basic
   constraints, key usage, extended key usage, subject alternative names, key identifiers, name

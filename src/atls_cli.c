@@ -32,7 +32,8 @@
 typedef struct out {
     char *p;
     size_t n, cap;
-    int oom;
+    int oom, json, secret; /* json: head() written (cmd names the command); secret: keys inside, wiped */
+    const char *cmd;
 } out;
 
 static void put(out *o, const char *s, size_t n) {
@@ -41,7 +42,17 @@ static void put(out *o, const char *s, size_t n) {
         size_t cap = o->cap ? o->cap : 4096;
         char *q;
         while (cap < o->n + n + 1) cap *= 2;
-        if (!(q = (char *)realloc(o->p, cap))) {
+        if (o->secret) { /* never realloc: the old block would keep a copy of the keys */
+            if (!(q = (char *)malloc(cap))) {
+                o->oom = 1;
+                return;
+            }
+            if (o->p) {
+                atls_cpy(q, o->p, o->n + 1);
+                atls_wipe(o->p, o->cap);
+                free(o->p);
+            }
+        } else if (!(q = (char *)realloc(o->p, cap))) {
             o->oom = 1;
             return;
         }
@@ -115,19 +126,30 @@ static void jstr(out *o, const char *s) {
 }
 
 static void head(out *o, const char *cmd) {
+    o->json = 1, o->cmd = cmd;
     puts_(o, "{\"schema\":\"" ATLS_SCHEMA "\",\"version\":\"" ATLS_VERSION "\",\"command\":");
     jstr(o, cmd);
+}
+
+/* out of memory under --json: one JSON object from literals, no heap; nothing on stderr */
+static void oom_json(const char *cmd) {
+    const char *s = cmd ? cmd : "";
+    fputs("{\"schema\":\"" ATLS_SCHEMA "\",\"version\":\"" ATLS_VERSION "\",\"command\":\"", stdout);
+    for (; *s; s++) fputc(*s >= 0x20 && *s < 0x7f && *s != '"' && *s != '\\' ? *s : '?', stdout);
+    fputs("\",\"ok\":false,\"error\":\"out of memory\"}\n", stdout);
 }
 
 static int flush(out *o, FILE *f) {
     int rc = 0;
     if (o->oom) {
-        fputs("acuens-tls: out of memory\n", stderr);
+        if (o->json) oom_json(o->cmd), f = stdout;
+        else fputs("acuens-tls: out of memory\n", stderr);
         rc = 1;
     } else if (o->n && fwrite(o->p, 1, o->n, f) != o->n) {
         rc = 1;
     }
     fflush(f);
+    if (o->p && o->secret) atls_wipe(o->p, o->cap);
     free(o->p);
     memset(o, 0, sizeof *o);
     return rc;
@@ -354,12 +376,17 @@ static int parse(int argc, char **argv, args *a, char *err, size_t cap) {
 
 /* ------------------------------------------------------------------ hash, keygen */
 
+/* a hex digit with no table and no branch: keys go through here */
+static char hex_nibble(unsigned v) {
+    unsigned gt9 = (9u - v) >> 31;
+    return (char)('0' + v + gt9 * ('a' - '0' - 10u));
+}
+
 static void hex(out *o, const uint8_t *p, size_t n) {
-    static const char hx[] = "0123456789abcdef";
     size_t i;
     for (i = 0; i < n; i++) {
         char t[2];
-        t[0] = hx[p[i] >> 4], t[1] = hx[p[i] & 15];
+        t[0] = hex_nibble(p[i] >> 4), t[1] = hex_nibble(p[i] & 15u);
         put(o, t, 2);
     }
 }
@@ -431,8 +458,12 @@ static int cmd_keygen(const args *a) {
         rc = atls_random(seed, 64), pl = ATLS_MLKEM768_EK, sl = ATLS_MLKEM768_DK, kl = 64;
         if (!rc) atls_mlkem768_keygen_internal(pub, priv, seed, seed + 32);
     }
-    if (rc) return fail(1, a->json, "keygen", atls_strerror(rc));
+    if (rc) {
+        atls_wipe(priv, sizeof priv), atls_wipe(seed, sizeof seed);
+        return fail(1, a->json, "keygen", atls_strerror(rc));
+    }
     memset(&o, 0, sizeof o);
+    o.secret = 1;
     if (a->json) {
         head(&o, "keygen");
         puts_(&o, ",\"ok\":true,\"algorithm\":");
@@ -846,19 +877,34 @@ static int cmd_bench(const args *a) {
 
 /* ------------------------------------------------------------------ main */
 
+/* 1 for --version / -V, 2 for --help / -h */
+static int meta_flag(const char *s) {
+    return !strcmp(s, "--version") || !strcmp(s, "-V") ? 1 : !strcmp(s, "--help") || !strcmp(s, "-h") ? 2 : 0;
+}
+
 static int run_main(int argc, char **argv) {
     args a;
     char err[600];
-    int i, j = 0;
-    /* --json anywhere before "--"; --version and --help (after any --json): plain text */
+    int i, j = 0, meta = 0, n_meta = 0, n_json = 0, other = 0;
+    /* --json anywhere before "--"; --version and --help first (after one --json, or with one
+       after them): plain text. Anything else beside them is a bad argument (exit 2) */
     for (i = 1; i < argc && strcmp(argv[i], "--"); i++) j |= !strcmp(argv[i], "--json");
     for (i = 1; i < argc && !strcmp(argv[i], "--json"); i++) {}
-    if (i < argc && (!strcmp(argv[i], "--version") || !strcmp(argv[i], "-V"))) {
-        fputs("acuens-tls " ATLS_VERSION "\n", stdout);
-        return 0;
-    }
-    if (i < argc && (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h"))) {
-        usage(stdout);
+    if (i < argc && meta_flag(argv[i])) {
+        for (i = 1; i < argc; i++) {
+            int k = meta_flag(argv[i]);
+            if (k) meta = k, n_meta++;
+            else if (!strcmp(argv[i], "--json")) n_json++;
+            else other++;
+        }
+        if (n_meta > 1 || n_json > 1 || other) {
+            if (!j) usage(stderr);
+            return fail(2, j, "",
+                        n_json > 1 ? "option given twice: --json"
+                                   : "--help and --version take no other argument (one --json at most)");
+        }
+        if (meta == 1) fputs("acuens-tls " ATLS_VERSION "\n", stdout);
+        else usage(stdout);
         return 0;
     }
     if (parse(argc, argv, &a, err, sizeof err)) {
@@ -913,7 +959,11 @@ int wmain(int argc, wchar_t **wargv) {
     int i, rc;
     if (!argv) return 1;
     for (i = 0; i < argc; i++)
-        if (!(argv[i] = utf8_of(wargv[i]))) return 1;
+        if (!(argv[i] = utf8_of(wargv[i]))) {
+            while (i--) free(argv[i]);
+            free(argv);
+            return 1;
+        }
     SetConsoleOutputCP(CP_UTF8);
     _setmode(_fileno(stdout), _O_BINARY);
     _setmode(_fileno(stderr), _O_BINARY);

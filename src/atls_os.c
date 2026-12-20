@@ -200,6 +200,7 @@ int atls_os_system_roots(atls_trust *t, size_t *added) {
 #include <sys/random.h>
 #endif
 
+#if !defined(__APPLE__) && !defined(__OpenBSD__) /* getentropy there: no /dev/urandom fallback to keep */
 static int urandom(uint8_t *p, size_t n) {
     FILE *f = fopen("/dev/urandom", "rb");
     size_t k;
@@ -208,6 +209,7 @@ static int urandom(uint8_t *p, size_t n) {
     fclose(f);
     return k == n ? ATLS_OK : ATLS_ERR_RNG;
 }
+#endif
 
 int atls_os_random(void *dst, size_t n) {
     uint8_t *p = (uint8_t *)dst;

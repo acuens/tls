@@ -16,7 +16,9 @@ WinHTTP，没有任何第三方代码，连 libm 都不用，也不碰 Socket。
   Expand-Label）、PBKDF2-HMAC-SHA256；AES-128/256-GCM（位切片 AES 无查表，恒定时间 GHASH）与
   ChaCha20-Poly1305（先验标签再解密）；X25519、P-256 ECDH、Ed25519（严格：规范编码、S < L）、
   ECDSA P-256 / P-384（RFC 6979 确定性随机数）、RSA-PSS 与 RSA PKCS #1 v1.5 验签（2048–4096 位）。
-  秘密比较一律 `atls_ct_eq`，释放前 `atls_wipe` 清零；秘密路径无秘密分支、无秘密下标访存。
+  秘密比较一律 `atls_ct_eq`，释放前及所有错误路径上 `atls_wipe` 清零；秘密路径无秘密分支、无秘密下标访存
+  （P-256 密钥与 RFC 6979 随机数按标准做拒绝采样重试除外）。原语自查长度上限：`atls_aead_seal` /
+  `atls_chacha20` 超出 GCM 或 ChaCha20 的上限时返回 `ATLS_ERR_LIMIT`，且不碰任何缓冲区。
 * **严格 X.509**：DER 仅接受最短长度（拒绝不定长、前导零、尾随字节，嵌套深度受限），PEM 支持
   `cacert.pem` 这类多证书包；v3 扩展（基本约束、密钥用途、扩展密钥用途、主题备用名、密钥标识、名称约束；
   未知关键扩展一律拒绝）；中间证书可乱序传入，限深限次构链；有效期按显式时间校验（WebAssembly 无时钟）；

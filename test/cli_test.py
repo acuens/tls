@@ -109,6 +109,23 @@ def main():
     for args in (["--help"], ["--json", "--help"], ["-h"]):
         rc, out, err = run(args)
         check(rc == 0 and out.startswith(b"acuens-tls 1.0.0") and b"usage:" in out and err == b"", "help %s" % args)
+    for args in (["--version", "--json"], ["-V", "--json"]):
+        rc, out, err = run(args)
+        check(rc == 0 and out == b"acuens-tls 1.0.0\n" and err == b"", "version %s" % args)
+    for args in (["--help", "--json"], ["-h", "--json"]):
+        rc, out, err = run(args)
+        check(rc == 0 and out.startswith(b"acuens-tls 1.0.0") and b"usage:" in out and err == b"", "help %s" % args)
+    # --version and --help with anything else: exit 2 (one JSON error with --json before "--", nothing on stderr)
+    for args in (["--version", "extra"], ["--help", "extra"], ["--help", "--version"], ["--version", "--version"], ["--help", "--help"],
+                 ["-h", "-V"], ["--help", "--unknown"], ["--version", "hash", "sha256"]):
+        bad(args, "meta %s" % " ".join(args), "")
+    for args in (["--json", "--json", "--help"], ["--version", "--json", "--json"], ["--help", "--unknown", "--json"], ["--json", "--version", "--json"]):
+        j = jrun(args, 2, "meta %s" % " ".join(args), "")
+        check(j.get("ok") is False, "meta %s: ok false" % " ".join(args))
+    rc, out, err = run(["--help", "--"])
+    check(rc == 2 and out == b"" and b"usage:" in err and b"acuens-tls: " in err, "meta --help --: plain error exit %d" % rc)
+    rc, out, err = run(["--help", "--", "--json"])
+    check(rc == 2 and out == b"" and b"acuens-tls: " in err, "meta --help -- --json (--json after --): plain error exit %d" % rc)
 
     # bad arguments: exit 2
     bad([], "no command", "")

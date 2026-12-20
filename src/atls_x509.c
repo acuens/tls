@@ -277,19 +277,26 @@ static int parse_ext(atls_cert *c, atls_slice oid, int critical, atls_slice v) {
         if (atls_der_get(&v, 0x04, &c->ski) || v.n || !c->ski.n) return ATLS_ERR_DECODE;
         return ATLS_OK;
     }
-    if (atls_oid_is(oid, OID_AKI)) {
+    if (atls_oid_is(oid, OID_AKI)) { /* RFC 5280 4.2.1.1: [0] keyIdentifier, [1] authorityCertIssuer, [2] serial; nothing else */
         if (atls_der_get(&v, 0x30, &s) || v.n) return ATLS_ERR_DECODE;
         if ((r = atls_der_opt(&s, 0x80, &c->aki)) < 0) return r;
-        return ATLS_OK; /* the issuer name and serial forms are not used */
+        if ((r = atls_der_opt(&s, 0xa1, &x)) < 0 || (r && (!x.n || atls_der_check(x.p, x.n, 8)))) return ATLS_ERR_DECODE;
+        if ((r = atls_der_opt(&s, 0x82, &x)) < 0 ||
+            (r && (!x.n || (x.n > 1 && ((!x.p[0] && !(x.p[1] & 0x80)) || (x.p[0] == 0xff && (x.p[1] & 0x80)))))))
+            return ATLS_ERR_DECODE; /* the serial: a minimal INTEGER */
+        return s.n ? ATLS_ERR_DECODE : ATLS_OK; /* the issuer name and serial forms are not used */
     }
     if (atls_oid_is(oid, OID_NC)) {
         if (atls_der_get(&v, 0x30, &s) || v.n) return ATLS_ERR_DECODE;
         c->nc = s;
         return ATLS_OK;
     }
-    if (atls_oid_is(oid, OID_POLICIES) || atls_oid_is(oid, OID_POLICY_MAP) || atls_oid_is(oid, OID_POLICY_CONS) ||
-        atls_oid_is(oid, OID_INHIBIT))
-        return atls_der_check(v.p, v.n, 8); /* recognized; the initial policy set is any-policy */
+    /* policies: checked as DER, never processed (no RFC 5280 6.1 policy tree), so a critical one is
+       refused like any extension this library does not enforce (RFC 5280 4.2) */
+    if ((atls_oid_is(oid, OID_POLICIES) || atls_oid_is(oid, OID_POLICY_MAP) || atls_oid_is(oid, OID_POLICY_CONS) ||
+         atls_oid_is(oid, OID_INHIBIT)) &&
+        (r = atls_der_check(v.p, v.n, 8)) != 0)
+        return r;
     if (critical) c->unknown_critical = 1;
     return ATLS_OK;
 }
@@ -857,6 +864,18 @@ static int nc_check(const atls_cert *ca, const atls_cert *sub, unsigned long *bu
     unsigned tag, btag, gtag;
     int pass;
     if (!ca->nc.n) return ATLS_OK;
+    /* the structure first, whatever names sub has: [0] permitted and [1] excluded only; DNS and IP
+       subtrees (an IP base is address and mask: 8 or 32 bytes); no minimum or maximum (RFC 5280
+       4.2.1.10); subtrees of other types (directoryName, e-mail, URI) cannot be enforced: refused */
+    trees = ca->nc;
+    while (trees.n) {
+        if (atls_der_next(&trees, &tag, &s) || (tag != 0xa0 && tag != 0xa1)) return ATLS_ERR_CERT_USAGE;
+        while (s.n) {
+            if (atls_der_get(&s, 0x30, &gs) || atls_der_next(&gs, &btag, &base) || gs.n) return ATLS_ERR_CERT_USAGE;
+            if (btag == 0x87 && base.n != 8 && base.n != 32) return ATLS_ERR_CERT_USAGE;
+            if (btag != 0x82 && btag != 0x87) return ATLS_ERR_CERT_CRITICAL;
+        }
+    }
     for (pass = 0; pass < 2; pass++) { /* [0] permitted, [1] excluded */
         atls_slice all = ca->nc;
         int r;
@@ -884,13 +903,6 @@ static int nc_check(const atls_cert *ca, const atls_cert *sub, unsigned long *bu
                 }
                 if (!pass && seen && !inside) return ATLS_ERR_CERT_USAGE;
                 if (pass && inside) return ATLS_ERR_CERT_USAGE;
-            }
-            /* subtrees of other types (directoryName, e-mail, URI) cannot be enforced: refuse them */
-            s = trees;
-            while (s.n) {
-                /* RFC 5280: minimum (default 0) and maximum never appear in certificates */
-                if (atls_der_get(&s, 0x30, &gs) || atls_der_next(&gs, &btag, &base) || gs.n) return ATLS_ERR_CERT_USAGE;
-                if (btag != 0x82 && btag != 0x87) return ATLS_ERR_CERT_CRITICAL;
             }
         }
     }
@@ -986,8 +998,11 @@ static int names_ok(vctx *v, const atls_cert *ca, size_t depth) { /* ca's name c
     size_t i;
     int rc;
     if (!ca->nc.n) return ATLS_OK;
-    for (i = 0; i <= depth; i++)
-        if ((rc = nc_check(ca, v->chain[v->path[i]], &v->nc_budget)) != 0) return rc;
+    for (i = 0; i <= depth; i++) {
+        const atls_cert *sub = v->chain[v->path[i]];
+        if (i && same_name(sub->issuer, sub->subject)) continue; /* RFC 5280 4.2.1.10: self-issued intermediates are exempt, the leaf never */
+        if ((rc = nc_check(ca, sub, &v->nc_budget)) != 0) return rc;
+    }
     return ATLS_OK;
 }
 
@@ -1153,18 +1168,20 @@ static int ec_private(atls_slice v, uint8_t *priv) { /* SEC 1 ECPrivateKey for P
     if (atls_der_get(&v, 0x30, &s) || v.n || atls_der_get(&s, 0x02, &x) || atls_der_small(x, 1, &ver) || ver != 1) return ATLS_ERR_DECODE;
     if (atls_der_get(&s, 0x04, &x) || x.n != 32) return ATLS_ERR_DECODE;
     atls_cpy(priv, x.p, 32);
-    if ((r = atls_der_opt(&s, 0xa0, &x)) < 0) return r;
-    if (r) {
+    if ((r = atls_der_opt(&s, 0xa0, &x)) > 0) {
         atls_slice oid;
-        if (atls_der_get(&x, 0x06, &oid) || x.n || !atls_oid_is(oid, OID_P256)) return ATLS_ERR_UNSUPPORTED;
+        r = atls_der_get(&x, 0x06, &oid) || x.n || !atls_oid_is(oid, OID_P256) ? ATLS_ERR_UNSUPPORTED : 0;
     }
-    if ((r = atls_der_opt(&s, 0xa1, &x)) < 0) return r;
-    return s.n ? ATLS_ERR_DECODE : ATLS_OK;
+    if (r >= 0) r = atls_der_opt(&s, 0xa1, &x);
+    if (r >= 0) r = s.n ? ATLS_ERR_DECODE : ATLS_OK;
+    if (r) atls_wipe(priv, 32); /* no key copy left behind on an error */
+    return r;
 }
 
 static int parse_key(const uint8_t *der, size_t len, int *type, uint8_t *priv) {
     atls_slice in, s, x, alg, oid, inner;
     long ver;
+    int r;
     in.p = der, in.n = len;
     if (atls_der_get(&in, 0x30, &s) || in.n || atls_der_get(&s, 0x02, &x) || atls_der_small(x, 1, &ver)) return ATLS_ERR_DECODE;
     if (ver == 1 && s.n && s.p[0] == 0x04) { /* SEC 1 */
@@ -1173,6 +1190,11 @@ static int parse_key(const uint8_t *der, size_t len, int *type, uint8_t *priv) {
         return ec_private(in, priv);
     }
     if (atls_der_get(&s, 0x30, &alg) || atls_der_get(&alg, 0x06, &oid) || atls_der_get(&s, 0x04, &inner)) return ATLS_ERR_DECODE;
+    /* RFC 5208 5 / RFC 5958 2: version 0 or 1, [0] attributes, then (version 1) [1] publicKey; nothing more */
+    if ((r = atls_der_opt(&s, 0xa0, &x)) < 0 || (r && atls_der_check(x.p, x.n, 8))) return ATLS_ERR_DECODE;
+    if (ver == 1 && (r = atls_der_opt(&s, 0x81, &x)) != 0 && (r < 0 || !x.n || x.p[0] > 7 || (x.n == 1 && x.p[0])))
+        return ATLS_ERR_DECODE;
+    if (s.n) return ATLS_ERR_DECODE;
     if (atls_oid_is(oid, OID_ED25519)) {
         if (alg.n || atls_der_get(&inner, 0x04, &x) || inner.n || x.n != 32) return ATLS_ERR_DECODE;
         *type = ATLS_KEY_ED25519;
@@ -1234,9 +1256,8 @@ int atls_identity_new_der(atls_identity **out, const uint8_t *const *certs, cons
     int type, rc;
     *out = 0;
     if (!certs || !lens || !key) return ATLS_ERR_ARG;
-    if ((rc = parse_key(key, klen, &type, priv)) != 0) return rc;
-    rc = atls_identity_new_raw(out, certs, lens, n, type, priv);
-    atls_wipe(priv, sizeof priv);
+    if ((rc = parse_key(key, klen, &type, priv)) == 0) rc = atls_identity_new_raw(out, certs, lens, n, type, priv);
+    atls_wipe(priv, sizeof priv); /* on every path */
     return rc;
 }
 
@@ -1433,6 +1454,7 @@ int atls_certgen_make(uint8_t **der, size_t *len, const atls_certgen *g) {
         atls_derw_end(&v, t2), atls_derw_end(&v, a), atls_derw_end(&v, s);
         w_ext(&tbs, OID_NC, 1, &v);
     }
+    if (g->ext_len) atls_buf_put(&tbs, g->ext, g->ext_len);
     if (g->critical_unknown) {
         v.n = 0;
         atls_buf_put(&v, "\x05\x00", 2);

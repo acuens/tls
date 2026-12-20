@@ -21,6 +21,7 @@
 #   FUZZ        mutations per parser in test_tls. Default: 5000
 #   OPENSSL     the openssl for test/openssl_parity.py. Default: openssl on PATH (none: the parity audit is skipped)
 #   NODE        the node for test/wasm_host.mjs (audit wasm). Default: node on PATH (none: skipped)
+#   REQUIRE_WASM=1  audit wasm fails when there is no clang with a wasm32 target (CI and releases)
 #   AUDIT_IDENTITY=0  audit privacy without checking commit authors
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -274,18 +275,28 @@ run_tests() {
 }
 
 # the library for wasm32: no C library (no header beyond the compiler's own), every public
-# function exported, nothing imported
+# function exported, nothing imported. Returns 0 with a fresh build/acuens_tls.wasm; 2 when there
+# is no clang or the probe shows it has no wasm32 target; 1 on any other failure (never a stale file)
 build_wasm() {
     local c exports=() f
-    c=$(a_clang) || { echo "wasm: skipped (no clang)"; return 1; }
-    echo 'int f(void){return 0;}' >build/wasm_probe.c
+    mkdir -p build || return 1
+    rm -f build/acuens_tls.wasm build/wasm_probe.c build/wasm_probe.o || return 1
+    c=$(a_clang) || { echo "wasm: skipped (no clang)"; return 2; }
+    if ! echo 'int f(void){return 0;}' >build/wasm_probe.c; then echo "wasm: cannot write build/wasm_probe.c" >&2; return 1; fi
     if ! "$c" --target=wasm32 -nostdlib -c -o build/wasm_probe.o build/wasm_probe.c >/dev/null 2>&1; then
+        rm -f build/wasm_probe.c build/wasm_probe.o
         echo "wasm: skipped ($c has no wasm32 target)"
+        return 2
+    fi
+    rm -f build/wasm_probe.c build/wasm_probe.o
+    for f in $(grep -oE '\batls_[a-z0-9_]+\(' include/acuens_tls.h | tr -d '(' | sort -u); do exports+=("-Wl,--export=$f"); done
+    if ! "$c" --target=wasm32 -nostdlib -mbulk-memory "${WARN[@]}" -fno-unroll-loops -fno-inline-functions -fvisibility=hidden \
+        -Wl,--no-entry -Wl,-z,stack-size=262144 -Wl,--gc-sections -Wl,--strip-all "${exports[@]}" -o build/acuens_tls.wasm "${LIB_SRC[@]}"; then
+        rm -f build/acuens_tls.wasm
+        echo "wasm: the wasm32 build failed" >&2
         return 1
     fi
-    for f in $(grep -oE '\batls_[a-z0-9_]+\(' include/acuens_tls.h | tr -d '(' | sort -u); do exports+=("-Wl,--export=$f"); done
-    "$c" --target=wasm32 -nostdlib -mbulk-memory "${WARN[@]}" -fno-unroll-loops -fno-inline-functions -fvisibility=hidden \
-        -Wl,--no-entry -Wl,-z,stack-size=262144 -Wl,--gc-sections -Wl,--strip-all "${exports[@]}" -o build/acuens_tls.wasm "${LIB_SRC[@]}"
+    if [ ! -s build/acuens_tls.wasm ]; then echo "wasm: no build/acuens_tls.wasm" >&2; return 1; fi
     echo "wasm: build/acuens_tls.wasm $(wc -c <build/acuens_tls.wasm | tr -d ' ') bytes, ${#exports[@]} exports"
 }
 
@@ -313,7 +324,7 @@ arm64_check() {
 }
 
 audit() {
-    local py cc
+    local py cc rc
     py=$(find_python) || die "audit: needs Python 3.8+"
     cc=$(compiler)
     case ${1:-all} in
@@ -328,12 +339,17 @@ audit() {
             else "$py" -I test/audit.py --privacy .; fi ;;
         arm64) arm64_check ;;
         wasm)
-            if build_wasm; then
-                "$py" -I test/audit.py --wasm build/acuens_tls.wasm --wasm-max "$MAX_WASM"
-                # the module in a real engine: no import, atls_alloc, entropy through atls_rng_seed, the self-test
-                if command -v "${NODE:-node}" >/dev/null 2>&1; then "${NODE:-node}" test/wasm_host.mjs build/acuens_tls.wasm
-                else echo "wasm_host: skipped (no node: set NODE)"; fi
-            fi ;;
+            rc=0
+            build_wasm || rc=$?
+            if [ "$rc" = 1 ]; then echo "audit wasm: FAIL (the wasm32 module was not built)" >&2; return 1; fi
+            if [ "$rc" = 2 ]; then
+                if [ "${REQUIRE_WASM:-0}" = 1 ]; then echo "audit wasm: FAIL (REQUIRE_WASM=1 and no clang with a wasm32 target)" >&2; return 1; fi
+                return 0
+            fi
+            "$py" -I test/audit.py --wasm build/acuens_tls.wasm --wasm-max "$MAX_WASM"
+            # the module in a real engine: no import, atls_alloc, entropy through atls_rng_seed, the self-test
+            if command -v "${NODE:-node}" >/dev/null 2>&1; then "${NODE:-node}" test/wasm_host.mjs build/acuens_tls.wasm
+            else echo "wasm_host: skipped (no node: set NODE)"; fi ;;
         all)
             audit binaries
             "$py" -I test/audit.py --source . --workflows .github/workflows

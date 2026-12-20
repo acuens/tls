@@ -347,6 +347,8 @@ def audit_workflows(d):
         check("ubuntu-24.04" in t and "macos-26" in t and "windows-latest" in t, "workflows: %s runners" % name)
         check("retention-days: 1" in t and "persist-credentials: false" in t, "workflows: %s artifact retention / credentials" % name)
     check("all_platforms" in ci and "CC: clang" in ci and "OPENSSL" in ci and "audit wasm" in ci, "workflows: ci (Clang, all_platforms, OpenSSL parity, wasm)")
+    check("REQUIRE_WASM: 1" in ci and "REQUIRE_WASM=1 ./build.sh audit wasm" in rel and "REQUIRE_WASM: 1" in rel,
+          "workflows: the wasm32 audits must run with REQUIRE_WASM=1 (no green run without the module)")
     for needle in ("Extract release highlights", "### What's changed", "### Highlights", "**Full Changelog**", "release-changelog",
                    "path: notes", "SHA256SUMS.txt", "acuens-release.json", "attest-build-provenance", "dry_run", "ATLS_VERSION",
                    "git archive", "gh release create", "acuens_tls.wasm"):

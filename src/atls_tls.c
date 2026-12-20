@@ -125,6 +125,15 @@ static void len_end(atls_buf *b, size_t pos, int bytes) {
 
 static int rec_out(atls_conn *c, unsigned type, const uint8_t *data, size_t n);
 
+/* RFC 8446 7.1: the handshake secrets and the key shares are done with once the handshake is */
+static void wipe_hs_secrets(atls_conn *c) {
+    atls_wipe(c->master, sizeof c->master), atls_wipe(c->c_hs, sizeof c->c_hs), atls_wipe(c->s_hs, sizeof c->s_hs);
+    atls_wipe(c->c_ap, sizeof c->c_ap), atls_wipe(c->x_priv, sizeof c->x_priv), atls_wipe(c->p_priv, sizeof c->p_priv);
+    if (c->kem) atls_free_wipe(c->kem, ATLS_X25519MLKEM768_SECRET), c->kem = 0;
+}
+
+/* RFC 8446 6: a fatal error ends the connection; the alert is queued (encrypted when the keys
+   are on), then every secret goes, record keys included */
 static int fail(atls_conn *c, int err, int alert, const char *why) {
     if (c->err) return c->err;
     c->err = err;
@@ -136,6 +145,8 @@ static int fail(atls_conn *c, int err, int alert, const char *why) {
         c->alert_sent = alert;
         rec_out(c, 21, a, 2);
     }
+    wipe_hs_secrets(c);
+    atls_wipe(&c->rd, sizeof c->rd), atls_wipe(&c->wr, sizeof c->wr);
     return err;
 }
 
@@ -249,11 +260,11 @@ static void finished_mac(atls_conn *c, const uint8_t *base, uint8_t *out) {
 static int rec_out(atls_conn *c, unsigned type, const uint8_t *data, size_t n) { /* never calls fail() */
     size_t maxf = c->cfg.max_fragment && c->cfg.max_fragment < REC_PLAIN ? c->cfg.max_fragment : REC_PLAIN;
     do {
-        size_t k = n < maxf ? n : maxf, at;
+        size_t k = n < maxf ? n : maxf, at, pad = c->wr.on && (c->test & 128) ? c->tseed : 0; /* tests: tseed bytes of padding */
         uint8_t *h;
-        if (c->out.n + k + 5 + 17 > OUT_HARD) return ATLS_ERR_LIMIT;
+        if (c->out.n + k + 5 + 17 + pad > OUT_HARD) return ATLS_ERR_LIMIT;
         c->out.oom = 0;
-        if (atls_buf_reserve(&c->out, k + 5 + 17)) return ATLS_ERR_NOMEM;
+        if (atls_buf_reserve(&c->out, k + 5 + 17 + pad)) return ATLS_ERR_NOMEM;
         at = c->out.n;
         h = c->out.p + at;
         h[1] = 3, h[2] = type == 22 && c->state == C_WAIT_SH && !c->hrr && !c->wr.on ? 1 : 3;
@@ -263,15 +274,16 @@ static int rec_out(atls_conn *c, unsigned type, const uint8_t *data, size_t n) {
             c->out.n += 5 + k;
         } else {
             uint8_t nonce[12];
-            size_t len = k + 1 + 16;
+            size_t len = k + 1 + pad + 16;
             int i;
             if (c->wr.seq == UINT64_MAX) return ATLS_ERR_LIMIT;
             h[0] = 23, h[3] = (uint8_t)(len >> 8), h[4] = (uint8_t)len;
             atls_cpy(h + 5, data, k);
             h[5 + k] = (uint8_t)type;
+            atls_zero(h + 6 + k, pad);
             atls_cpy(nonce, c->wr.iv, 12);
             for (i = 0; i < 8; i++) nonce[4 + i] ^= (uint8_t)(c->wr.seq >> (56 - 8 * i));
-            atls_aead_seal(&c->wr.aead, nonce, h, 5, h + 5, k + 1, h + 5, h + 5 + k + 1);
+            if (atls_aead_seal(&c->wr.aead, nonce, h, 5, h + 5, k + 1 + pad, h + 5, h + 6 + k + pad)) return ATLS_ERR_LIMIT;
             c->wr.seq++;
             c->out.n += 5 + len;
         }
@@ -369,6 +381,7 @@ static int make_share(atls_conn *c, unsigned group, atls_buf *b, int reuse) { /*
 
 /* client: the shared secret from the server's share */
 static int client_shared(atls_conn *c, unsigned group, const uint8_t *ke, size_t n, uint8_t *ss, size_t *sl) {
+    int rc;
     if (group == ATLS_GROUP_X25519) {
         if (n != 32) return ATLS_ERR_DECODE;
         *sl = 32;
@@ -379,9 +392,12 @@ static int client_shared(atls_conn *c, unsigned group, const uint8_t *ke, size_t
         *sl = 32;
         return atls_p256_ecdh(ss, c->p_priv, ke) ? ATLS_ERR_DECODE : ATLS_OK;
     }
-    if (n != ATLS_X25519MLKEM768_SERVER || !c->kem) return ATLS_ERR_DECODE;
+    if (n != ATLS_X25519MLKEM768_SERVER) return ATLS_ERR_DECODE; /* the server's fault: illegal_parameter */
     *sl = 64;
-    return atls_x25519mlkem768_decaps(ss, ke, c->kem);
+    if (!c->kem) return ATLS_ERR;
+    if (c->test & 1024) c->kem[2336] ^= 1; /* tests: our decapsulation key fails its hash check */
+    rc = atls_x25519mlkem768_decaps(ss, ke, c->kem);
+    return rc == ATLS_ERR_DECODE ? ATLS_ERR : rc; /* the length is right: DECODE is our key's check (internal_error) */
 }
 
 /* server: our share and the shared secret from the client's share */
@@ -695,12 +711,15 @@ static int recv_server_hello(atls_conn *c, rdr r, const uint8_t *raw, size_t raw
     {
         uint8_t ss[64];
         size_t sl = 0;
-        if ((rc = client_shared(c, group, ke.p, ke.n, ss, &sl)) != 0)
-            return fail(c, rc == ATLS_ERR_VERIFY ? ATLS_ERR_PROTOCOL : rc, A_ILLEGAL, "bad server key share");
-        c->group = (uint16_t)group;
-        th_add(c, raw, rawlen);
-        hs_keys(c, ss, sl);
+        if ((rc = client_shared(c, group, ke.p, ke.n, ss, &sl)) == 0) {
+            c->group = (uint16_t)group;
+            th_add(c, raw, rawlen);
+            hs_keys(c, ss, sl);
+        }
         atls_wipe(ss, sizeof ss);
+        /* RFC 10024 4.2: a bad share from the server is illegal_parameter, a failure of our own key internal_error */
+        if (rc == ATLS_ERR) return fail(c, ATLS_ERR, A_INTERNAL, "our X25519MLKEM768 key failed its check");
+        if (rc) return fail(c, rc == ATLS_ERR_VERIFY ? ATLS_ERR_PROTOCOL : rc, A_ILLEGAL, "bad server key share");
     }
     atls_wipe(c->x_priv, 32), atls_wipe(c->p_priv, 32);
     if (c->kem) atls_free_wipe(c->kem, ATLS_X25519MLKEM768_SECRET), c->kem = 0;
@@ -789,6 +808,7 @@ static int client_second_flight(atls_conn *c) {
     if ((rc = send_finished(c, c->c_hs)) != 0) return rc;
     set_keys(c, &c->wr, c->c_ap);
     c->state = ST_DONE;
+    wipe_hs_secrets(c);
     return ATLS_OK;
 }
 
@@ -958,12 +978,15 @@ static int recv_client_hello(atls_conn *c, rdr r, const uint8_t *raw, size_t raw
     {
         uint8_t ours[ATLS_X25519MLKEM768_SERVER], ss[64];
         size_t ol = 0, sl = 0;
-        if ((rc = server_shared(group, share, share_len, ours, &ol, ss, &sl)) != 0)
-            return fail(c, rc == ATLS_ERR_RNG ? rc : ATLS_ERR_PROTOCOL, rc == ATLS_ERR_RNG ? A_INTERNAL : A_ILLEGAL, "bad client key share");
-        c->group = (uint16_t)group;
-        if ((rc = server_hello_msg(c, 0, group, ours, ol)) != 0) return rc;
-        hs_keys(c, ss, sl);
+        int bad = (rc = server_shared(group, share, share_len, ours, &ol, ss, &sl)) != 0;
+        if (!bad) {
+            c->group = (uint16_t)group;
+            if (c->test & 256) ol--; /* tests: a key share one byte short */
+            if ((rc = server_hello_msg(c, 0, group, ours, ol)) == 0) hs_keys(c, ss, sl);
+        }
         atls_wipe(ss, sizeof ss);
+        if (bad) return fail(c, rc == ATLS_ERR_RNG ? rc : ATLS_ERR_PROTOCOL, rc == ATLS_ERR_RNG ? A_INTERNAL : A_ILLEGAL, "bad client key share");
+        if (rc) return rc;
     }
     if (c->sid_len) send_ccs(c);
     { /* EncryptedExtensions */
@@ -1011,6 +1034,7 @@ static int recv_client_hello(atls_conn *c, rdr r, const uint8_t *raw, size_t raw
         derive(c, c->master, "s ap traffic", s_ap);
         set_keys(c, &c->wr, s_ap);
         atls_wipe(s_ap, sizeof s_ap);
+        atls_wipe(c->master, sizeof c->master), atls_wipe(c->s_hs, sizeof c->s_hs); /* only c_hs and c_ap still to come */
     }
     c->state = c->cr_seen ? S_WAIT_CERT : S_WAIT_FIN;
     return ATLS_OK;
@@ -1117,6 +1141,7 @@ static int handle(atls_conn *c, unsigned type, const uint8_t *raw, size_t len) {
         th_add(c, raw, len);
         set_keys(c, &c->rd, c->c_ap);
         c->state = ST_DONE;
+        wipe_hs_secrets(c);
         return ATLS_OK;
     case ST_DONE:
         if (type == 24) {
@@ -1142,10 +1167,9 @@ static int handshake_messages(atls_conn *c) {
     while (c->hs.n - off >= 4 && !c->err) {
         const uint8_t *m = c->hs.p + off;
         size_t len = (size_t)m[1] << 16 | (size_t)m[2] << 8 | m[3];
-        size_t maxhs = c->cfg.max_handshake ? c->cfg.max_handshake : 65536;
         unsigned epoch = c->rd.epoch;
-        if (len > maxhs) return fail(c, ATLS_ERR_LIMIT, A_OVERFLOW, "handshake message over the limit");
-        if (c->hs.n - off < 4 + len) break;
+        if (len > c->cfg.max_handshake) return fail(c, ATLS_ERR_LIMIT, A_OVERFLOW, "handshake message over the limit");
+        if (c->hs.n - off - 4 < len) break;
         rc = handle(c, m[0], m, 4 + len);
         off += 4 + len;
         if (rc) break;
@@ -1176,7 +1200,8 @@ static int one_record(atls_conn *c) {
     if (c->rec_len || c->in_len < 5) return 0;
     type = h[0], len = (size_t)h[3] << 8 | h[4];
     if (len > REC_CIPHER || (!c->rd.on && len > REC_PLAIN)) return fail(c, ATLS_ERR_LIMIT, A_OVERFLOW, "record too long");
-    if (h[1] != 3 || h[2] > 4) return fail(c, ATLS_ERR_DECODE, A_DECODE, "not a TLS record");
+    /* h[1..2], legacy_record_version: ignored for all purposes (RFC 8446 5.1); encrypted, the header is authenticated */
+    if (type < 20 || type > 23) return fail(c, ATLS_ERR_PROTOCOL, A_UNEXPECTED, "unknown record type"); /* RFC 8446 5, at the header */
     if (c->in_len < 5 + len) return 0;
     c->rec_in++;
     if (type == 20) { /* middlebox compatibility: dropped during the handshake */
@@ -1198,6 +1223,7 @@ static int one_record(atls_conn *c) {
             return fail(c, ATLS_ERR_VERIFY, A_BAD_MAC, "record does not authenticate (bad_record_mac)");
         c->rd.seq++;
         n = len - 16;
+        if (n > REC_PLAIN + 1) return fail(c, ATLS_ERR_LIMIT, A_OVERFLOW, "record inner plaintext too long"); /* RFC 8446 5.4 */
         while (n && !body[n - 1]) n--; /* padding */
         if (!n) return fail(c, ATLS_ERR_PROTOCOL, A_UNEXPECTED, "record without a content type");
         type = body[--n];
@@ -1208,10 +1234,10 @@ static int one_record(atls_conn *c) {
     }
     if (c->hs.n && type != 22) return fail(c, ATLS_ERR_PROTOCOL, A_UNEXPECTED, "record inside a fragmented handshake message");
     if (type == 22) {
-        size_t maxhs = c->cfg.max_handshake ? c->cfg.max_handshake : 65536;
+        size_t cap = c->cfg.max_handshake + REC_PLAIN + 4;
         int rc;
         if (!n) return fail(c, ATLS_ERR_PROTOCOL, A_UNEXPECTED, "empty handshake record");
-        if (c->hs.n + n > maxhs + REC_PLAIN + 4) return fail(c, ATLS_ERR_LIMIT, A_OVERFLOW, "handshake message over the limit");
+        if (c->hs.n > cap || n > cap - c->hs.n) return fail(c, ATLS_ERR_LIMIT, A_OVERFLOW, "handshake message over the limit");
         atls_buf_put(&c->hs, body, n);
         if (c->hs.oom) return fail(c, ATLS_ERR_NOMEM, A_INTERNAL, "out of memory");
         drop_record(c, 5 + len);
@@ -1271,6 +1297,7 @@ static int conn_new(atls_conn **out, const atls_config *cfg, int server) {
     if (!cfg || (cfg->ciphers && !cfg->n_ciphers) || (cfg->groups && !cfg->n_groups) || cfg->n_ciphers > 3 || cfg->n_groups > 3 ||
         (cfg->n_alpn && !cfg->alpn) || (cfg->max_fragment && cfg->max_fragment < 64))
         return ATLS_ERR_ARG; /* records under 64 bytes would split alerts (RFC 8449's floor) */
+    if (cfg->max_handshake > 0xffffffu) return ATLS_ERR_LIMIT; /* a handshake length has 24 bits */
     {
         size_t i;
         for (i = 0; cfg->ciphers && i < cfg->n_ciphers; i++)
@@ -1293,7 +1320,8 @@ static int conn_new(atls_conn **out, const atls_config *cfg, int server) {
     c->server = server;
     c->alert_sent = c->alert_rcvd = -1;
     c->min_rsa = 2048;
-    c->hs.max = (cfg->max_handshake ? cfg->max_handshake : 65536) + REC_PLAIN + 8;
+    if (!c->cfg.max_handshake) c->cfg.max_handshake = 65536;
+    c->hs.max = c->cfg.max_handshake + REC_PLAIN + 8; /* at most 16,793,607: no overflow with a 32-bit size_t */
     atls_hash_init(&c->th256, ATLS_SHA256);
     atls_hash_init(&c->th384, ATLS_SHA384);
     c->state = server ? S_WAIT_CH : ST_START;
@@ -1589,6 +1617,19 @@ int atls_test_client_replay(atls_conn *c, const uint8_t *ch, size_t chlen, const
     th_add(c, ch, chlen);
     c->state = C_WAIT_SH;
     return ATLS_OK;
+}
+
+static int all_zero(const void *p, size_t n) {
+    const uint8_t *b = (const uint8_t *)p;
+    unsigned x = 0;
+    while (n--) x |= *b++;
+    return !x;
+}
+
+int atls_test_wiped(const atls_conn *c) {
+    int hs = all_zero(c->master, sizeof c->master) && all_zero(c->c_hs, sizeof c->c_hs) && all_zero(c->s_hs, sizeof c->s_hs) &&
+             all_zero(c->c_ap, sizeof c->c_ap) && all_zero(c->x_priv, sizeof c->x_priv) && all_zero(c->p_priv, sizeof c->p_priv) && !c->kem;
+    return hs | (all_zero(&c->rd, sizeof c->rd) && all_zero(&c->wr, sizeof c->wr)) << 1;
 }
 
 void atls_test_set(atls_conn *c, unsigned flags, uint32_t seed) {

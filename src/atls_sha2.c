@@ -123,7 +123,7 @@ void atls_sha256(const void *data, size_t n, uint8_t out[32]) {
 static void sha512_start(atls_sha512_ctx *c, const uint64_t *iv, unsigned outlen) {
     int i;
     for (i = 0; i < 8; i++) c->h[i] = iv[i];
-    c->len = 0;
+    c->len = c->len_hi = 0;
     c->outlen = outlen;
 }
 
@@ -133,7 +133,9 @@ void atls_sha384_init(atls_sha512_ctx *c) { sha512_start(c, IV384, 48); }
 void atls_sha512_update(atls_sha512_ctx *c, const void *data, size_t n) {
     const uint8_t *p = (const uint8_t *)data;
     size_t used = (size_t)(c->len & 127);
-    c->len += n;
+    uint64_t prev = c->len;
+    c->len += (uint64_t)n;
+    if (c->len < prev) c->len_hi++; /* the carry into the high 64 bits (FIPS 180-4 5.1.2) */
     if (used) {
         size_t k = 128 - used < n ? 128 - used : n;
         atls_cpy(c->buf + used, p, k);
@@ -157,7 +159,8 @@ static void sha512_finish(atls_sha512_ctx *c, uint8_t *out) {
         sha512_block(c->h, c->buf);
         used = 0;
     }
-    atls_zero(c->buf + used, 120 - used);
+    atls_zero(c->buf + used, 112 - used);
+    atls_put_be64(c->buf + 112, (c->len_hi << 3) | (c->len >> 61)); /* the 128-bit bit length, big-endian */
     atls_put_be64(c->buf + 120, c->len << 3);
     sha512_block(c->h, c->buf);
     for (i = 0; i < 8; i++) atls_put_be64(full + 8 * i, c->h[i]);
@@ -330,6 +333,7 @@ int atls_pbkdf2_sha256(const void *pw, size_t pwlen, const void *salt, size_t sl
     uint32_t blk = 0, i;
     size_t done = 0, j;
     if (!iterations) return ATLS_ERR_ARG;
+    if (atls_above(outlen, 0xffffffffull * 32u)) return ATLS_ERR_LIMIT; /* RFC 8018 5.2: (2^32 - 1) * hLen */
     atls_hmac_init(&base, ATLS_SHA256, pw, pwlen);
     while (done < outlen) {
         size_t k;
