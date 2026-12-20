@@ -1,0 +1,310 @@
+name: Release
+
+# Runs only when started by hand. Pushing a tag starts nothing. A release is
+#   git tag v1.0.0 && git push origin v1.0.0
+#   gh workflow run release.yml -f tag=v1.0.0 -f dry_run=false
+# The default is a dry run: everything is built, tested and audited, checksums and
+# acuens-release.json are written to the run summary, but nothing is attested or
+# published.
+#
+# Jobs: tag (read-only) checks the tag and that it matches ATLS_VERSION, extracts the
+# release highlights from CHANGELOG.md (git log as the fallback), makes the source
+# tarball (git archive: the tracked files) and the wasm32 module (acuens_tls.wasm: the
+# library with no C library and no import); build (read-only, from the tag) builds,
+# tests and audits the CLI on Linux, macOS and Windows; publish computes checksums,
+# attests the programs, the module and the source (Rekor) and creates the release. If
+# Rekor or the release API fails, re-run only the failed job: nothing is rebuilt.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag to release, vMAJOR.MINOR.PATCH (must already exist)
+        required: true
+        type: string
+      dry_run:
+        description: Dry run (build, test and audit, but attest and publish nothing)
+        type: boolean
+        default: true
+
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  tag:
+    name: Tag, version, highlights, source and wasm32
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      commit: ${{ steps.commit.outputs.commit }}
+    env:
+      TAG: ${{ inputs.tag }}
+    steps:
+      - name: Check the tag
+        run: |
+          [[ $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::tag '$TAG' is not vMAJOR.MINOR.PATCH"; exit 1; }
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - id: commit
+        run: |
+          grep -q "#define ATLS_VERSION \"${TAG#v}\"" include/acuens_tls.h || { echo "::error::ATLS_VERSION is not ${TAG#v}"; exit 1; }
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Extract release highlights
+        env:
+          REPO: ${{ github.repository }}
+        run: |
+          mkdir -p build
+          python3 - "$TAG" "$REPO" <<'EOF' > build/changelog-snippet.md
+          import os, re, subprocess, sys
+
+          tag, repo = sys.argv[1], sys.argv[2]
+
+          def git(*args):
+              r = subprocess.run(["git", *args], capture_output=True, text=True)
+              return r.stdout.strip() if r.returncode == 0 else ""
+
+          tags = [t for t in git("tag", "--sort=-v:refname", "--merged", tag, "v*").splitlines() if t and t != tag]
+          prev = tags[0] if tags else ""
+
+          body = ""
+          if os.path.isfile("CHANGELOG.md"):
+              lines = open("CHANGELOG.md", encoding="utf-8").read().splitlines()
+              pat = re.compile(rf"^##\s+{re.escape(tag)}(?:\s|$)")
+              in_sec, buf = False, []
+              for ln in lines:
+                  if pat.match(ln):
+                      in_sec = True
+                      continue
+                  if in_sec:
+                      if ln.startswith("## "):
+                          break
+                      buf.append(ln)
+              body = "\n".join(buf).strip()
+
+          if not body:
+              rng = f"{prev}..{tag}" if prev else tag
+              commits = git("log", "--no-merges", "-n", "20", "--pretty=- %s (%h)", rng)
+              body = commits or f"- Release `{tag}`."
+
+          heading = "### What's changed" if prev else "### Highlights"
+          print(heading)
+          print()
+          print(body)
+          if prev:
+              print()
+              print(f"**Full Changelog**: https://github.com/{repo}/compare/{prev}...{tag}")
+          EOF
+          cat build/changelog-snippet.md
+
+      - name: Source tarball
+        run: git archive --format=tar.gz --prefix="acuens-tls-$TAG/" -o "build/acuens-tls-$TAG-source.tar.gz" "$TAG"
+
+      - name: The wasm32 module (no C library, no import, at most 110,000 bytes)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld
+          CC=clang ./build.sh audit wasm
+          cp build/acuens_tls.wasm "build/acuens_tls-$TAG.wasm"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-changelog
+          path: build/changelog-snippet.md
+          if-no-files-found: error
+          retention-days: 1
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: source
+          path: |
+            build/acuens-tls-${{ inputs.tag }}-source.tar.gz
+            build/acuens_tls-${{ inputs.tag }}.wasm
+          if-no-files-found: error
+          retention-days: 1
+
+  build:
+    name: Program ${{ matrix.platform }}
+    needs: tag
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            platform: linux-x86_64
+            ext: ''
+          - os: macos-26
+            platform: macos-arm64
+            ext: ''
+          - os: windows-latest
+            platform: windows-x86_64
+            ext: .exe
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      TAG: ${{ inputs.tag }}
+      PLATFORM: ${{ matrix.platform }}
+      EXT: ${{ matrix.ext }}
+    steps:
+      - name: Check the tag
+        run: |
+          [[ $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::tag '$TAG' is not vMAJOR.MINOR.PATCH"; exit 1; }
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+
+      - name: MinGW-w64 gcc (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          C:\msys64\usr\bin\pacman.exe -Sy --noconfirm --needed mingw-w64-ucrt-x86_64-gcc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "C:\msys64\ucrt64\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Build and test (vectors, TLS in memory, allocation failures, fuzz, embedding, self-test, CLI contract; on Linux sanitizers)
+        run: ./build.sh test
+
+      - name: Size, imports, hardening, symbols and self-test
+        run: ./build.sh audit binaries
+
+      - name: Every audit gate (Linux)
+        if: runner.os == 'Linux'
+        env:
+          AUDIT_IDENTITY: 0
+        run: |
+          sudo apt-get install -y -qq clang lld
+          ./build.sh audit
+
+      - name: Name the file
+        run: cp "build/acuens-tls$EXT" "build/acuens-tls-$TAG-$PLATFORM$EXT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: programs-${{ matrix.platform }}
+          path: build/acuens-tls-${{ inputs.tag }}-${{ matrix.platform }}${{ matrix.ext }}
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Checksums, attestation, release
+    needs: [tag, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write # create the release
+      id-token: write # sign the attestation with this run's identity
+      attestations: write # store the attestation
+    env:
+      TAG: ${{ inputs.tag }}
+      COMMIT: ${{ needs.tag.outputs.commit }}
+      DRY_RUN: ${{ inputs.dry_run }}
+      REPO: ${{ github.repository }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: programs-*
+          path: dist
+          merge-multiple: true
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: source
+          path: dist
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-changelog
+          path: notes
+
+      - name: SHA256SUMS.txt, acuens-release.json, release notes
+        run: |
+          cd dist
+          files=("acuens-tls-$TAG-linux-x86_64" "acuens-tls-$TAG-macos-arm64" "acuens-tls-$TAG-windows-x86_64.exe"
+                 "acuens_tls-$TAG.wasm" "acuens-tls-$TAG-source.tar.gz")
+          for f in "${files[@]}"; do [ -f "$f" ] || { echo "::error::missing $f"; exit 1; }; done
+          [ "$(find . -type f | wc -l)" -eq 5 ] || { echo "::error::unexpected files: $(ls)"; exit 1; }
+          sha256sum "${files[@]}" > SHA256SUMS.txt
+          python3 - "$TAG" "$COMMIT" "${files[@]}" <<'EOF'
+          import hashlib, json, os, sys
+          tag, commit, files = sys.argv[1], sys.argv[2], sys.argv[3:]
+          kinds = ["cli", "cli", "cli", "wasm", "source"]
+          platforms = ["linux-x86_64", "macos-arm64", "windows-x86_64", "wasm32", "any"]
+          arts = [{"file": f, "kind": k, "platform": p, "bytes": os.path.getsize(f),
+                   "sha256": hashlib.sha256(open(f, "rb").read()).hexdigest()} for f, k, p in zip(files, kinds, platforms)]
+          meta = {"name": "tls", "version": tag[1:], "tag": tag, "commit": commit, "license": "MIT",
+                  "homepage": "https://github.com/acuens/tls", "repository": "https://github.com/acuens/tls",
+                  "artifacts": arts}
+          with open("acuens-release.json", "w") as out:
+              json.dump(meta, out, indent=2)
+              out.write("\n")
+          EOF
+          {
+            if [ -s ../notes/changelog-snippet.md ]; then
+              cat ../notes/changelog-snippet.md
+              echo
+              echo "---"
+              echo
+            fi
+            echo "Built by GitHub Actions from the public source at \`$TAG\` (\`$COMMIT\`), [workflow run]($RUN_URL),"
+            echo "with a build provenance attestation from GitHub for each program, the wasm32 module and the source tarball."
+            echo
+            echo "| File | Bytes | SHA-256 |"
+            echo "| --- | ---: | --- |"
+            for f in "${files[@]}"; do echo "| \`$f\` | $(wc -c < "$f" | tr -d ' ') | \`$(sha256sum "$f" | cut -d' ' -f1)\` |"; done
+            echo
+            echo "### Verify before running"
+            echo
+            echo '```sh'
+            echo "sha256sum -c SHA256SUMS.txt --ignore-missing"
+            echo "gh attestation verify acuens-tls-$TAG-linux-x86_64 --repo $REPO"
+            echo "chmod +x acuens-tls-$TAG-linux-x86_64 && ./acuens-tls-$TAG-linux-x86_64 --selftest"
+            echo '```'
+            echo
+            echo "- \`acuens-tls\`: cryptography, X.509 and TLS 1.3 (X25519MLKEM768 first) in pure C99: hash, keygen, inspect-cert,"
+            echo "  verify-cert and an in-memory TLS 1.3 loopback. It opens no socket."
+            echo "- \`acuens_tls-$TAG.wasm\`: the library for wasm32, no import; the host supplies entropy (\`atls_set_rng\`)."
+            echo "- One file each, no installation. Linux: glibc 2.34 or newer, links only libc.so.6. macOS: 12 or newer on"
+            echo "  Apple silicon, not notarized (\`xattr -d com.apple.quarantine\` after verifying). Windows: not"
+            echo "  code-signed, KERNEL32, BCRYPT and the UCRT only."
+            echo "- \`acuens-release.json\`: name, version, commit and the files above, for tools."
+          } > release-notes.md
+          { echo "## tls $TAG (dry run: $DRY_RUN)"; echo; cat release-notes.md; echo; echo '```json'; cat acuens-release.json; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          chmod +x "acuens-tls-$TAG-linux-x86_64" "acuens-tls-$TAG-macos-arm64"
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        if: ${{ !inputs.dry_run }}
+        with:
+          subject-path: |
+            dist/acuens-tls-${{ inputs.tag }}-linux-x86_64
+            dist/acuens-tls-${{ inputs.tag }}-macos-arm64
+            dist/acuens-tls-${{ inputs.tag }}-windows-x86_64.exe
+            dist/acuens_tls-${{ inputs.tag }}.wasm
+            dist/acuens-tls-${{ inputs.tag }}-source.tar.gz
+
+      - name: Create the GitHub release
+        if: ${{ !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cd dist
+          gh release create "$TAG" --verify-tag --title "tls $TAG" --notes-file release-notes.md \
+            "acuens-tls-$TAG-linux-x86_64" "acuens-tls-$TAG-macos-arm64" "acuens-tls-$TAG-windows-x86_64.exe" \
+            "acuens_tls-$TAG.wasm" "acuens-tls-$TAG-source.tar.gz" SHA256SUMS.txt acuens-release.json

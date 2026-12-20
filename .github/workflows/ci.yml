@@ -1,0 +1,124 @@
+name: CI
+
+# Runs only when started by hand (Actions > CI > Run workflow, or
+# `gh workflow run ci.yml --ref main`). Pushes, pull requests and tags start
+# nothing, so no run uses minutes unasked.
+#
+# Linux: the CLI and the library with GCC; test_tls (known answers, negative
+# cases, TLS 1.3 in memory, injected allocation failures, mutation fuzzing),
+# again under ASan + UBSan + LSan and under Clang's trapping UBSan; the library
+# embedded; the self-test; the CLI contract; real TLS 1.3 against Ubuntu's
+# openssl s_server and s_client (OpenSSL 3.5+ adds X25519MLKEM768); the
+# benchmark and every audit gate, the wasm32 module included; then the same
+# build and tests with Clang, and the GCC and Clang outputs compared byte for
+# byte. With all_platforms, the build, tests, benchmark and program audit also
+# run on macOS (Apple silicon) and Windows
+# (gh workflow run ci.yml -f all_platforms=true).
+on:
+  workflow_dispatch:
+    inputs:
+      all_platforms:
+        description: Also build, test and audit on macOS and Windows
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: Linux (GCC and Clang, sanitizers, OpenSSL interoperability, wasm32, bench, audit)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      OPENSSL: openssl
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld openssl
+          gcc --version | head -n 1
+          clang --version | head -n 1
+          python3 --version
+          openssl version
+
+      - name: Build the CLI and the library (GCC)
+        run: ./build.sh build
+
+      - name: Tests (vectors, negative cases, TLS in memory, allocation failures, fuzz, ASan + UBSan, trapping UBSan, embedding, CLI contract, OpenSSL interoperability)
+        run: ./build.sh test
+
+      - name: Benchmark (shared runners, informative)
+        continue-on-error: true
+        run: ./build.sh bench
+
+      - name: Audit (binaries, source, workflows, privacy, audit wasm)
+        env:
+          AUDIT_IDENTITY: 0
+        run: ./build.sh audit
+
+      - name: The same with Clang
+        env:
+          CC: clang
+        run: |
+          rm -rf build/obj build/*.a build/acuens-tls
+          ./build.sh build
+          SANITIZE=0 ./build.sh test
+          ./build.sh audit binaries
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: openssl-parity-linux
+          path: build/parity-rows.json
+          if-no-files-found: error
+          retention-days: 1
+
+  other:
+    name: Build and test on ${{ matrix.os }}
+    needs: linux
+    if: ${{ inputs.all_platforms }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The runner's MSYS2 provides a native MinGW-w64 gcc (UCRT) and objdump.
+      - name: MinGW-w64 gcc (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          C:\msys64\usr\bin\pacman.exe -Sy --noconfirm --needed mingw-w64-ucrt-x86_64-gcc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "C:\msys64\ucrt64\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Build the CLI and the library
+        run: ./build.sh build
+
+      - name: Tests (vectors, TLS in memory, allocation failures, fuzz, embedding, CLI contract)
+        run: ./build.sh test
+
+      - name: Benchmark (shared runners, informative)
+        continue-on-error: true
+        run: ./build.sh bench
+
+      - name: Audit the program (size, imports, hardening, symbols, self-test) and the source
+        run: |
+          ./build.sh audit binaries
+          ./build.sh audit source
