@@ -69,8 +69,8 @@ static inline void atls_put_le64(uint8_t *p, uint64_t v) {
 
 /* ------------------------------------------------------------------ memory */
 
-void *atls_alloc(size_t n);  /* NULL on failure or n == 0 */
-void *atls_zalloc(size_t n); /* zeroed */
+void *atls_zalloc(size_t n); /* zeroed; atls_alloc (public) gives NULL on failure or n == 0 */
+int atls_drbg_bytes(void *dst, size_t n); /* the DRBG of atls_rng_seed: ATLS_ERR_RNG until seeded */
 void atls_free_wipe(void *p, size_t n);
 
 typedef struct atls_buf { /* a growable byte buffer; oom is sticky */
@@ -176,7 +176,8 @@ int atls_x509_verify_scheme(const atls_cert *c, unsigned scheme, const uint8_t *
 /* tests: a client that already sent ch (RFC 8448 traces), with RSA keys down to 1024 bits */
 int atls_test_client_replay(atls_conn *c, const uint8_t *ch, size_t chlen, const uint8_t x25519_priv[32]);
 /* tests: 1 a wrong Finished, 2 a wrong CertificateVerify, 4 a Hello without supported_versions, 8 every
- * outgoing plaintext handshake message mutated from seed, 16 a KeyUpdate of value 2 */
+ * outgoing plaintext handshake message mutated from seed, 16 a KeyUpdate of value 2, 32 a server
+ * CertificateRequest of 40 schemes with Ed25519 last, 64 atls_write_plain of 0 bytes sends an empty record */
 void atls_test_set(atls_conn *c, unsigned flags, uint32_t seed);
 int atls_x509_parse_ip(const char *s, uint8_t ip[16], size_t *len); /* 4 or 16 bytes; 0 when not an address */
 int atls_time_to_unix(int y, int mo, int d, int h, int mi, int s, int64_t *out);
@@ -198,7 +199,7 @@ typedef struct atls_certgen { /* the self-test, loopback and tests make their ce
     const uint8_t *signer_priv, *signer_pub;
     int critical_unknown, sha1, dup_ski; /* tests: an unknown critical extension, a SHA-1 OID, SKI twice */
     const char *nc_dns;                  /* name constraints: one DNS subtree, permitted (excluded with nc_exclude) */
-    int nc_exclude;
+    int nc_exclude, nc_minimum; /* tests: a GeneralSubtree with minimum 1 (never allowed) */
     uint32_t serial;
 } atls_certgen;
 

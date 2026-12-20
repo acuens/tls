@@ -12,6 +12,8 @@ static void (*g_free)(void *, void *);
 static void *g_actx;
 static int (*g_rng)(void *, void *, size_t);
 static void *g_rctx;
+static uint8_t g_drbg_key[32];
+static int g_drbg_ready;
 
 void atls_set_allocator(void *(*alloc_fn)(void *ctx, size_t n), void (*free_fn)(void *ctx, void *p), void *ctx) {
     if (alloc_fn && free_fn) {
@@ -51,11 +53,46 @@ void atls_set_rng(int (*fn)(void *ctx, void *dst, size_t n), void *ctx) {
     g_rctx = fn ? ctx : 0;
 }
 
+/* fast-key-erasure DRBG over SHAKE256: every request first replaces the key, so the bytes handed
+ * out can never be recomputed from a later state */
+int atls_rng_seed(const void *seed, size_t n) {
+    atls_sha3_ctx c;
+    if (!seed && !n) {
+        atls_wipe(g_drbg_key, sizeof g_drbg_key);
+        g_drbg_ready = 0;
+        return ATLS_OK;
+    }
+    if (!seed || !n || (!g_drbg_ready && n < 32)) return ATLS_ERR_ARG;
+    atls_sha3_init(&c, ATLS_SHAKE256);
+    atls_sha3_update(&c, "atls-seed", 9);
+    atls_sha3_update(&c, g_drbg_key, 32);
+    atls_sha3_update(&c, seed, n);
+    atls_shake_squeeze(&c, g_drbg_key, 32);
+    atls_wipe(&c, sizeof c);
+    g_drbg_ready = 1;
+    return ATLS_OK;
+}
+
+int atls_drbg_bytes(void *dst, size_t n) {
+    atls_sha3_ctx c;
+    if (!g_drbg_ready) return ATLS_ERR_RNG;
+    atls_sha3_init(&c, ATLS_SHAKE256);
+    atls_sha3_update(&c, "atls-drbg", 9);
+    atls_sha3_update(&c, g_drbg_key, 32);
+    atls_shake_squeeze(&c, g_drbg_key, 32); /* the next key first: backtracking resistance */
+    atls_shake_squeeze(&c, (uint8_t *)dst, n);
+    atls_wipe(&c, sizeof c);
+    return ATLS_OK;
+}
+
 int atls_random(void *dst, size_t n) {
+    int rc;
     if (!n) return ATLS_OK;
     if (!dst) return ATLS_ERR_ARG;
     if (g_rng) return g_rng(g_rctx, dst, n) == 0 ? ATLS_OK : ATLS_ERR_RNG;
-    return atls_os_random(dst, n);
+    rc = atls_os_random(dst, n);
+    if (rc == ATLS_ERR_RNG && g_drbg_ready) return atls_drbg_bytes(dst, n);
+    return rc;
 }
 
 int atls_ct_eq(const void *a, const void *b, size_t n) {

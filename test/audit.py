@@ -200,7 +200,7 @@ LAYOUT = ["LICENSE", "README.md", "README_CN.md", "CHANGELOG.md", "AGENTS.md", "
           "src/atls_internal.h", "src/atls_util.c", "src/atls_os.c", "src/atls_sha2.c", "src/atls_sha3.c", "src/atls_aead.c",
           "src/atls_rsa.c", "src/atls_ec.c", "src/atls_c25519.c", "src/atls_mlkem.c", "src/atls_der.c", "src/atls_x509.c",
           "src/atls_tls.c", "src/atls_self.c", "src/atls_cli.c", "test/test_tls.c", "test/test_vectors.h", "test/embed_test.c",
-          "test/tls_peer.c", "test/cli_test.py", "test/openssl_parity.py", "test/audit.py", "test/vectors/mlkem768_acvp.txt"]
+          "test/tls_peer.c", "test/cli_test.py", "test/openssl_parity.py", "test/audit.py", "test/vectors/mlkem768_acvp.txt", "test/wasm_host.mjs"]
 ALLOWED = {
     "include/acuens_tls.h": {"stddef.h", "stdint.h"},
     "src/atls_internal.h": {"acuens_tls.h", "string.h"},
@@ -238,7 +238,7 @@ def audit_source(root):
         low = b.lower()
         for wd in words:
             check(wd.encode() not in low, "source: %s mentions the private reference code (%s...)" % (f, wd[:2]))
-        if not re.search(r"\.(c|h|py|sh|md|yml|txt)$|^LICENSE$|^\.git", f):
+        if not re.search(r"\.(c|h|py|sh|md|yml|txt|mjs)$|^LICENSE$|^\.git", f):
             continue
         check(b"\r\n" not in b, "source: %s has CRLF line endings" % f)
         if f.startswith(("src/", "include/", ".github/", "test/vectors/")) or f in ("build.sh", "test/audit.py", "test/test_vectors.h"):
@@ -263,7 +263,7 @@ def audit_source(root):
               "source: %s calls the C library directly (only atls_os.c and the CLI may)" % f)
     h = read(os.path.join(root, "include/acuens_tls.h")).decode()
     check('#define ATLS_VERSION "1.0.0"' in h and '#define ATLS_SCHEMA "acuens-tls/1"' in h and 'extern "C"' in h, "source: version, schema, extern C")
-    for fn in ("atls_random", "atls_set_rng", "atls_ct_eq", "atls_wipe", "atls_sha256", "atls_sha384", "atls_sha512", "atls_sha3_256", "atls_sha3_512",
+    for fn in ("atls_random", "atls_set_rng", "atls_rng_seed", "atls_alloc", "atls_ct_eq", "atls_wipe", "atls_sha256", "atls_sha384", "atls_sha512", "atls_sha3_256", "atls_sha3_512",
                "atls_shake128", "atls_shake256", "atls_hmac", "atls_hkdf_extract", "atls_hkdf_expand", "atls_hkdf_expand_label", "atls_pbkdf2_sha256",
                "atls_aead_init", "atls_aead_seal", "atls_aead_open", "atls_x25519", "atls_p256_ecdh", "atls_mlkem768_keygen", "atls_mlkem768_encaps",
                "atls_mlkem768_decaps", "atls_x25519mlkem768_keygen", "atls_ed25519_sign", "atls_ed25519_verify", "atls_ecdsa_sign",

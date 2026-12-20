@@ -220,6 +220,8 @@ def main():
     j = jrun(["verify-cert", p("chain.pem"), "--ca", p("other.pem"), "--time", "1800000000", "--json"], 1, "untrusted", "verify-cert")
     check("trust anchor" in j.get("error", ""), "untrusted refused")
     jrun(["verify-cert", p("chain.pem"), "--ca", path, "--json"], 1, "roots not certificates", "verify-cert")
+    j = jrun(["verify-cert", p("rsa1024.pem"), "--ca", p("rsa1024.pem"), "--time", "1500000000", "--json"], 1, "RSA-1024 leaf", "verify-cert")
+    check("weak" in j.get("error", ""), "RSA-1024 leaf refused as weak: %r" % j.get("error"))
     rc, out, err = run(["verify-cert", p("chain.pem"), "--ca", p("root.pem"), "--time", "1800000000"])
     check(rc == 0 and out.startswith(b"verified: 3 certificates") and err == b"", "verify-cert plain")
     rc, out, err = run(["verify-cert", p("expired.pem"), "--ca", p("root.pem"), "--time", "1800000000"])

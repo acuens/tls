@@ -12,8 +12,9 @@ than changing it? Read `skills/acuens-tls/SKILL.md`.
   includes `<stddef.h>` and `<stdint.h>` only. New includes go on `ALLOWED` in `test/audit.py`.
 - **Platform code lives in `src/atls_os.c` only**: entropy (BCryptGenRandom, getrandom,
   getentropy), clocks, system roots (crypt32.dll loaded on demand). Under `__wasm__` it sees no
-  OS header: entropy comes from `atls_set_rng`, memory from its own allocator. No other source
-  calls the C library directly; memory goes through `atls_alloc` / `atls_free`.
+  OS header: entropy comes from `atls_rng_seed` (the DRBG in `atls_util.c`) or `atls_set_rng`,
+  memory from its own allocator. No other source calls the C library directly; memory goes
+  through `atls_alloc` / `atls_free`.
 - **Every global symbol is `atls_*`**; the archive has no `main` (`./build.sh audit binaries`).
 - **Secrets**: compared with `atls_ct_eq`, wiped with `atls_wipe` before memory is freed; no branch
   and no memory index depends on a secret (AES is bitsliced, the curves swap with masks, ML-KEM

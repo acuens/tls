@@ -811,7 +811,9 @@ int atls_x509_match_host(const atls_cert *c, const char *host) {
 
 static int dns_within(const uint8_t *name, size_t n, const uint8_t *base, size_t bn) { /* RFC 5280 4.2.1.10 */
     size_t i;
-    if (!bn) return 1;
+    if (!bn) return 1; /* an empty base: every name */
+    if (bn == 1 && base[0] == '.') return 0; /* "." is no subtree, and never every name */
+    if (base[bn - 1] == '.') bn--;           /* "example.com." as "example.com" */
     if (n && name[n - 1] == '.') n--;
     if (base[0] == '.') { /* subdomains only */
         if (n <= bn) return 0;
@@ -828,6 +830,9 @@ static int dns_within(const uint8_t *name, size_t n, const uint8_t *base, size_t
 /* a wildcard name "*.rest" may stand for a name inside base: base lies under ".rest" */
 static int wild_may_hit(const uint8_t *name, size_t n, const uint8_t *base, size_t bn) {
     size_t i;
+    if (n && name[n - 1] == '.') n--; /* "*.example.com." as "*.example.com" */
+    if (bn == 1 && base[0] == '.') return 0;
+    if (bn && base[bn - 1] == '.') bn--;
     if (n < 3 || name[0] != '*' || name[1] != '.') return 0;
     name++, n--; /* ".rest" */
     if (bn && base[0] == '.') base++, bn--;
@@ -868,7 +873,7 @@ static int nc_check(const atls_cert *ca, const atls_cert *sub, unsigned long *bu
                 if (gtag != 0x82 && gtag != 0x87) continue;
                 s = trees;
                 while (s.n) {
-                    if (atls_der_get(&s, 0x30, &gs) || atls_der_next(&gs, &btag, &base)) return ATLS_ERR_CERT_USAGE;
+                    if (atls_der_get(&s, 0x30, &gs) || atls_der_next(&gs, &btag, &base) || gs.n) return ATLS_ERR_CERT_USAGE;
                     if (!*budget) return ATLS_ERR_LIMIT;
                     --*budget;
                     if (btag != gtag) continue;
@@ -883,7 +888,8 @@ static int nc_check(const atls_cert *ca, const atls_cert *sub, unsigned long *bu
             /* subtrees of other types (directoryName, e-mail, URI) cannot be enforced: refuse them */
             s = trees;
             while (s.n) {
-                if (atls_der_get(&s, 0x30, &gs) || atls_der_next(&gs, &btag, &base)) return ATLS_ERR_CERT_USAGE;
+                /* RFC 5280: minimum (default 0) and maximum never appear in certificates */
+                if (atls_der_get(&s, 0x30, &gs) || atls_der_next(&gs, &btag, &base) || gs.n) return ATLS_ERR_CERT_USAGE;
                 if (btag != 0x82 && btag != 0x87) return ATLS_ERR_CERT_CRITICAL;
             }
         }
@@ -967,6 +973,7 @@ static int issuer_fits(const atls_cert *sub, const atls_cert *iss) {
 static int ca_ok(const vctx *v, const atls_cert *ca, size_t inter_below, int anchor) {
     unsigned want = v->purpose == ATLS_PURPOSE_SERVER ? ATLS_EKU_SERVER : v->purpose == ATLS_PURPOSE_CLIENT ? ATLS_EKU_CLIENT : 0;
     if (ca->unknown_critical) return ATLS_ERR_CERT_CRITICAL;
+    if (ca->key_type == ATLS_KEY_RSA && ca->key_bits < 2048) return ATLS_ERR_CERT_WEAK;
     if (!(anchor && ca->version == 1) && (!ca->has_bc || !ca->is_ca)) return ATLS_ERR_CERT_USAGE;
     if (ca->has_ku && !(ca->ku & ATLS_KU_KEY_CERT_SIGN)) return ATLS_ERR_CERT_USAGE;
     if (ca->path_len >= 0 && inter_below > (size_t)ca->path_len) return ATLS_ERR_CERT_USAGE;
@@ -1034,6 +1041,7 @@ int atls_x509_verify_chain(const atls_trust *t, atls_cert *const *chain, size_t 
     if (leaf->unknown_critical) rc = ATLS_ERR_CERT_CRITICAL;
     else if (want && leaf->has_eku && !(leaf->eku & (want | ATLS_EKU_ANY))) rc = ATLS_ERR_CERT_USAGE;
     else if (purpose && leaf->has_ku && !(leaf->ku & ATLS_KU_DIGITAL_SIGNATURE)) rc = ATLS_ERR_CERT_USAGE;
+    else if (leaf->key_type == ATLS_KEY_RSA && leaf->key_bits < 2048) rc = ATLS_ERR_CERT_WEAK; /* trusted directly or not */
     else if (!time_ok(leaf, now)) rc = ATLS_ERR_CERT_EXPIRED;
     else if (host && (rc = atls_x509_match_host(leaf, host)) != 0) rc = ATLS_ERR_CERT_NAME;
     else rc = ATLS_OK;
@@ -1421,6 +1429,7 @@ int atls_certgen_make(uint8_t **der, size_t *len, const atls_certgen *g) {
         a = atls_derw_begin(&v, g->nc_exclude ? 0xa1 : 0xa0);
         t2 = atls_derw_begin(&v, 0x30);
         atls_derw_put(&v, 0x82, g->nc_dns, atls_strlen(g->nc_dns));
+        if (g->nc_minimum) atls_buf_put(&v, "\x80\x01\x01", 3);
         atls_derw_end(&v, t2), atls_derw_end(&v, a), atls_derw_end(&v, s);
         w_ext(&tbs, OID_NC, 1, &v);
     }

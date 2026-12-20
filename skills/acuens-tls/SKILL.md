@@ -102,3 +102,5 @@ atls_close_notify(c); /* drain */ atls_conn_free(c);
   `atls_ecdsa_sign/verify` (r || s), `atls_rsa_verify_pss/pkcs1`, `atls_random`, `atls_ct_eq`, `atls_wipe`.
 - One connection per thread at a time; trust stores and identities can be shared read-only.
   `atls_set_allocator` and `atls_set_rng` are global: set them before the first call.
+- WebAssembly (`./build.sh wasm`, no import): buffers from `atls_alloc` / `atls_free`; seed once with
+  `atls_rng_seed(p, 32)` (32+ bytes of `crypto.getRandomValues`), else every key or handshake gives `ATLS_ERR_RNG`.

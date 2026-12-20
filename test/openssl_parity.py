@@ -70,6 +70,7 @@ authorityKeyIdentifier=keyid
 KEYS = {"rsa": ["-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048"],
         "p256": ["-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256"],
         "p384": ["-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-384"],
+        "rsa1024": ["-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:1024"],
         "ed25519": ["-algorithm", "ED25519"]}
 
 
@@ -88,7 +89,7 @@ def make_pki(ossl, d):
     serial = 10
     leaves = [("rsa", "server", []), ("p256", "server", []), ("p384", "server", []), ("ed25519", "server", []),
               ("rsapss", "server", ["-sigopt", "rsa_padding_mode:pss", "-sigopt", "rsa_pss_saltlen:digest"]),
-              ("cli-ed25519", "client", []), ("cli-rsa", "client", []), ("cli-p384", "client", [])]
+              ("cli-ed25519", "client", []), ("cli-rsa", "client", []), ("cli-p384", "client", []), ("rsa1024", "server", [])]
     for name, ext, extra in leaves:
         kind = name.split("-")[-1] if name.startswith("cli-") else ("rsa" if name == "rsapss" else name)
         serial += 1
@@ -357,6 +358,9 @@ def certificates(a, p):
     rc, out, _ = sh([a.cli, "verify-cert", p("rsa.chain.pem"), "--ca", p("root.pem"), "--time", "4102444800", "--json"])
     orc, _, _ = sh([a.openssl, "verify", "-CAfile", p("root.pem"), "-untrusted", p("inter.pem"), "-attime", "4102444800", p("rsa.pem")])
     row("verify-cert expired", rc == 1 and orc != 0, "both refuse the chain in 2100: %s" % json.loads(out).get("error"))
+    rc, out, _ = sh([a.cli, "verify-cert", p("rsa1024.chain.pem"), "--ca", p("root.pem"), "--host", "localhost", "--json"])
+    row("verify-cert RSA-1024 leaf", rc == 1 and "weak" in json.loads(out).get("error", ""),
+        "an RSA-1024 leaf under OpenSSL's RSA-2048 intermediate refused: %s" % json.loads(out).get("error"))
     rc, out, _ = sh([a.cli, "verify-cert", p("cli-rsa.chain.pem"), "--ca", p("root.pem"), "--json"])
     row("verify-cert client EKU for a server", rc == 1, "clientAuth-only leaf refused for serverAuth: %s" % json.loads(out).get("error"))
 

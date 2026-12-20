@@ -5,7 +5,7 @@
 纯 C99 从零实现的密码学、X.509 与 TLS 1.3 底座：不依赖 OpenSSL、BoringSSL、Mbed TLS、SChannel 或
 WinHTTP，没有任何第三方代码，连 libm 都不用，也不碰 Socket。一个静态库（`libacuens_tls.a`）、一个头文件
 （`include/acuens_tls.h`，只包含 `<stddef.h>` 与 `<stdint.h>`）、一个命令行工具（`acuens-tls`，约
-150 KB），同一套源码还能编出约 105 KB、零导入的 wasm32 模块。TLS 采用 Sans-I/O 设计：密文由调用方搬进搬
+150 KB），同一套源码还能编出约 107 KB、零导入的 wasm32 模块。TLS 采用 Sans-I/O 设计：密文由调用方搬进搬
 出，同一个内核可服务事件循环、多线程、WebAssembly 宿主与普通阻塞回调。
 
 * **后量子优先**：首个密钥共享为 X25519MLKEM768（RFC 10024：ML-KEM-768 在前、X25519 在后；客户端
@@ -63,7 +63,8 @@ for (;;) {                       /* Socket 与事件循环归你：acuens/tls �
 ```
 
 链接 `libacuens_tls.a`（Windows 另加 `-lbcrypt`；Linux 只需 libc）。WebAssembly：`./build.sh wasm`
-编出模块后，用 `atls_set_rng` 注入宿主熵源。
+编出的模块零导入；缓冲区用 `atls_alloc` 分配（`atls_free` 释放），并用 `atls_rng_seed` 为内置 DRBG 播种一次
+（至少 32 字节，例如浏览器的 `crypto.getRandomValues`）。C 宿主也可以改用 `atls_set_rng` 注入回调。
 
 ## 构建与校验
 

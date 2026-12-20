@@ -6,7 +6,8 @@ All notable user-facing changes to this project are documented here.
 
 - **Initial release**: cryptography, X.509 and a TLS 1.3 client and server in pure C99 with no
   dependency and no socket: one static library, one header, one CLI of about 150 KB, and the same
-  sources as a 105 KB wasm32 module with no import.
+  sources as a wasm32 module of about 107 KB with no import (buffers through `atls_alloc`,
+  entropy through `atls_rng_seed`).
 - **Post-quantum by default**: X25519MLKEM768 (RFC 10024, ML-KEM first) is the first key share;
   ML-KEM-768 passes NIST's ACVP vectors; X25519 and secp256r1 with HelloRetryRequest.
 - **Primitives for the whole stack**: SHA-2, SHA-3 / SHAKE, HMAC, HKDF, PBKDF2, bitsliced

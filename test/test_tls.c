@@ -781,6 +781,35 @@ static void test_x509(void) {
         atls_trust_free(t3);
         unmk(&tmp), unmk(&tmp2), unmk(&nroot);
     }
+    { /* trailing dots on either side, minimum in a GeneralSubtree, the base "." */
+        static const char *const wdot[] = {"*.example.com."}, *const wild[] = {"*.example.com"}, *const sec[] = {"secret.example.com"},
+                                 *const www[] = {"www.example.com"};
+        struct { const char *base; int excl, minimum; const char *const *san; const char *host; int want; } nc[] = {
+            {"secret.example.com", 1, 0, wdot, "secret.example.com", ATLS_ERR_CERT_USAGE},
+            {"secret.example.com.", 1, 0, wild, "secret.example.com", ATLS_ERR_CERT_USAGE},
+            {"secret.example.com.", 1, 0, sec, "secret.example.com", ATLS_ERR_CERT_USAGE},
+            {"secret.example.com.", 1, 0, www, "www.example.com", ATLS_OK},
+            {".example.com.", 0, 0, www, "www.example.com", ATLS_OK},
+            {"example.com", 0, 1, www, "www.example.com", ATLS_ERR_CERT_USAGE},
+            {"example.com", 0, 1, NULL, NULL, ATLS_ERR_CERT_USAGE},
+            {".", 0, 0, www, "www.example.com", ATLS_ERR_CERT_USAGE},
+            {".", 1, 0, www, "www.example.com", ATLS_OK}};
+        size_t k;
+        for (k = 0; k < sizeof nc / sizeof *nc; k++) {
+            atls_trust *t3;
+            int rc;
+            g = G("NC Root", &rk, NULL, &rk, 1), g.nc_dns = nc[k].base, g.nc_exclude = nc[k].excl, g.nc_minimum = nc[k].minimum, mk(&nroot, &g);
+            g = G("nc leaf", &lk, &nroot, &rk, 0), g.dns = nc[k].san, g.n_dns = nc[k].san ? 1 : 0, mk(&tmp, &g);
+            atls_trust_new(&t3);
+            atls_trust_add_der(t3, nroot.der, nroot.len);
+            chain[0] = &tmp;
+            rc = vfy(t3, chain, 1, nc[k].host, NOW, 1);
+            CHECK(rc == nc[k].want, "name constraints %s base %s minimum %d, SAN %s: %d, want %d", nc[k].excl ? "excluded" : "permitted", nc[k].base,
+                  nc[k].minimum, nc[k].san ? nc[k].san[0] : "(none)", rc, nc[k].want);
+            atls_trust_free(t3);
+            unmk(&tmp), unmk(&nroot);
+        }
+    }
     /* a self-signed leaf trusted directly */
     {
         atls_trust *t3;
@@ -861,6 +890,17 @@ static void test_x509(void) {
     }
     atls_trust_free(t), atls_trust_free(t2);
     unmk(&root), unmk(&inter), unmk(&leaf), unmk(&l4), unmk(&l6), unmk(&lw), unmk(&other);
+    { /* RSA under 2048 bits refused as a leaf, even one trusted directly (RFC 8448's RSA-1024 certificate) */
+        static uint8_t der[600];
+        size_t dl = unhex(R8448_CERT_DER, der);
+        atls_trust *s;
+        atls_cert *rc1024 = NULL;
+        atls_trust_new(&s);
+        CHECK(atls_trust_add_der(s, der, dl) == ATLS_OK && atls_x509_parse(&rc1024, der, dl) == ATLS_OK, "RFC 8448 certificate parses");
+        CHECK(atls_x509_verify_chain(s, &rc1024, 1, NULL, 1500000000, ATLS_PURPOSE_ANY, NULL) == ATLS_ERR_CERT_WEAK, "RSA-1024 leaf refused as weak");
+        atls_x509_free(rc1024);
+        atls_trust_free(s);
+    }
     { /* the system's roots: the Windows ROOT store, a Linux bundle, /etc/ssl/cert.pem */
         atls_trust *s;
         int rc;
@@ -937,10 +977,10 @@ static void test_rfc8448(void) {
 /* ------------------------------------------------------------------ TLS: in memory */
 
 typedef struct pkit {
-    key root, leaf, edleaf, cli;
-    cert rootc, leafc, edc, clic, expc;
+    key root, leaf, edleaf, cli, edcli;
+    cert rootc, leafc, edc, clic, expc, edclic;
     atls_trust *trust;
-    atls_identity *id, *edid, *cliid, *expid;
+    atls_identity *id, *edid, *cliid, *expid, *edcliid;
 } pkit;
 
 static pkit P;
@@ -956,6 +996,8 @@ static void pki_up(void) {
     g.key_type = ATLS_KEY_ED25519, g.pub = P.edleaf.pub, mk(&P.edc, &g);
     g = G("old.localhost", &P.leaf, &P.rootc, &P.root, 0), g.dns = dns, g.n_dns = 1, g.not_after = 1750000000, mk(&P.expc, &g);
     g = G("client", &P.cli, &P.rootc, &P.root, 0), g.eku = ATLS_EKU_CLIENT, mk(&P.clic, &g);
+    mkkey(&P.edcli, ATLS_KEY_ED25519);
+    g = G("ed25519 client", &P.edcli, &P.rootc, &P.root, 0), g.eku = ATLS_EKU_CLIENT, mk(&P.edclic, &g);
     atls_trust_new(&P.trust);
     atls_trust_add_der(P.trust, P.rootc.der, P.rootc.len);
     ders[0] = P.leafc.der, lens[0] = P.leafc.len;
@@ -966,12 +1008,14 @@ static void pki_up(void) {
     CHECK(atls_identity_new_raw(&P.cliid, ders, lens, 1, ATLS_KEY_P256, P.cli.priv) == ATLS_OK, "client identity");
     ders[0] = P.expc.der, lens[0] = P.expc.len;
     CHECK(atls_identity_new_raw(&P.expid, ders, lens, 1, ATLS_KEY_P256, P.leaf.priv) == ATLS_OK, "expired identity");
+    ders[0] = P.edclic.der, lens[0] = P.edclic.len;
+    CHECK(atls_identity_new_raw(&P.edcliid, ders, lens, 1, ATLS_KEY_ED25519, P.edcli.priv) == ATLS_OK, "Ed25519 client identity");
 }
 
 static void pki_down(void) {
-    atls_identity_free(P.id), atls_identity_free(P.edid), atls_identity_free(P.cliid), atls_identity_free(P.expid);
+    atls_identity_free(P.id), atls_identity_free(P.edid), atls_identity_free(P.cliid), atls_identity_free(P.expid), atls_identity_free(P.edcliid);
     atls_trust_free(P.trust);
-    unmk(&P.rootc), unmk(&P.leafc), unmk(&P.edc), unmk(&P.clic), unmk(&P.expc);
+    unmk(&P.rootc), unmk(&P.leafc), unmk(&P.edc), unmk(&P.clic), unmk(&P.expc), unmk(&P.edclic);
 }
 
 static size_t move(atls_conn *a, atls_conn *b) {
@@ -1056,6 +1100,142 @@ static void test_loopback(int quick) {
         CHECK(run(cl, sv, &rc_c, &rc_s) == 0, "pair for the io wrappers");
         atls_conn_free(cl), atls_conn_free(sv);
     }
+}
+
+/* a ClientHello by hand: supported_groups [g], key shares for the groups of ks (0-terminated), SNI
+ * with an extra list entry when bad_sni */
+static size_t hand_hello(uint8_t *rec, unsigned g, const unsigned *ks, int bad_sni) {
+    static const uint8_t base[] = {0x00, 0x2b, 0x00, 0x03, 0x02, 0x03, 0x04, 0x00, 0x0d, 0x00, 0x06, 0x00, 0x04, 0x04, 0x03, 0x08, 0x07};
+    uint8_t priv[32], pub[32], *p = rec + 9, *e, *k;
+    size_t n;
+    memset(rec, 0, 9);
+    *p++ = 3, *p++ = 3;
+    atls_random(p, 32), p += 32;
+    *p++ = 0, *p++ = 0, *p++ = 2, *p++ = 0x13, *p++ = 0x01, *p++ = 1, *p++ = 0;
+    e = p, p += 2;
+    memcpy(p, base, sizeof base), p += sizeof base;
+    *p++ = 0, *p++ = 10, *p++ = 0, *p++ = 4, *p++ = 0, *p++ = 2, *p++ = (uint8_t)(g >> 8), *p++ = (uint8_t)g;
+    *p++ = 0, *p++ = 51, k = p, p += 4;
+    for (; *ks; ks++) {
+        atls_x25519_keygen(priv, pub);
+        *p++ = (uint8_t)(*ks >> 8), *p++ = (uint8_t)*ks, *p++ = 0, *p++ = 32;
+        memcpy(p, pub, 32), p += 32;
+    }
+    n = (size_t)(p - k - 4);
+    k[0] = (uint8_t)((n + 2) >> 8), k[1] = (uint8_t)(n + 2), k[2] = (uint8_t)(n >> 8), k[3] = (uint8_t)n;
+    if (bad_sni) { /* server_name: localhost, then a second entry */
+        static const uint8_t sni[] = {0x00, 0x00, 0x00, 0x14, 0x00, 0x12, 0x00, 0x00, 0x09, 'l', 'o', 'c', 'a', 'l', 'h', 'o', 's', 't', 0x00, 0x00, 0x03, 'x', 'y', 'z'};
+        memcpy(p, sni, sizeof sni), p += sizeof sni;
+    }
+    n = (size_t)(p - e - 2), e[0] = (uint8_t)(n >> 8), e[1] = (uint8_t)n;
+    n = (size_t)(p - rec - 9); /* the handshake body */
+    rec[0] = 22, rec[1] = 3, rec[2] = 1, rec[3] = (uint8_t)((n + 4) >> 8), rec[4] = (uint8_t)(n + 4);
+    rec[5] = 1, rec[6] = 0, rec[7] = (uint8_t)(n >> 8), rec[8] = (uint8_t)n;
+    return n + 9;
+}
+
+static void test_r1_tls(void) {
+    atls_conn *cl, *sv;
+    atls_config cc, sc;
+    atls_info ic, is;
+    uint8_t rec[600], buf[64];
+    size_t n, got, taken;
+    int rc_c, rc_s, i, rc;
+    static const unsigned x[] = {0x1d, 0}, xx[] = {0x1d, 0x1d, 0};
+    cfgs(&cc, &sc);
+    CHECK(atls_conn_new_client(&cl, &cc, ".") == ATLS_ERR_ARG, "server name \".\" refused (no 0-byte SNI)");
+    /* hand-made ClientHellos */
+    {
+        struct { unsigned g; const unsigned *ks; int bad_sni, want, alert; const char *what; } ch[] = {
+            {0x1d, x, 0, ATLS_WANT_WRITE, -1, "a valid hand-made ClientHello"},
+            {0x17, x, 0, ATLS_ERR_PROTOCOL, 47, "a key share for a group not in supported_groups"},
+            {0x1d, xx, 0, ATLS_ERR_PROTOCOL, 47, "two key shares of one group"},
+            {0x1d, x, 1, ATLS_ERR_DECODE, 50, "server_name_list with a trailing entry"}};
+        for (i = 0; i < 4; i++) {
+            n = hand_hello(rec, ch[i].g, ch[i].ks, ch[i].bad_sni);
+            atls_conn_new_server(&sv, &sc);
+            atls_feed_cipher(sv, rec, n, &taken);
+            rc = atls_handshake_step(sv);
+            atls_negotiated_info(sv, &is);
+            CHECK(rc == ch[i].want && (ch[i].alert < 0 || is.alert_sent == ch[i].alert), "%s: %d alert %d (%s)", ch[i].what, rc, is.alert_sent,
+                  atls_conn_error(sv));
+            atls_conn_free(sv);
+        }
+    }
+    /* records the server must refuse: a bad record version, change_cipher_spec floods, alerts */
+    atls_conn_new_server(&sv, &sc);
+    atls_feed_cipher(sv, "\x16\x03\x99\x00\x01\x01", 6, &taken);
+    CHECK(atls_handshake_step(sv) == ATLS_ERR_DECODE, "record version 0x0399 refused");
+    atls_conn_free(sv);
+    pair(&cl, &sv, &cc, &sc, "localhost");
+    atls_handshake_step(cl);
+    move(cl, sv);
+    atls_handshake_step(sv);
+    atls_feed_cipher(sv, "\x14\x03\x03\x00\x01\x01\x14\x03\x03\x00\x01\x01", 12, &taken);
+    CHECK(atls_handshake_step(sv) == ATLS_WANT_WRITE, "two change_cipher_spec records tolerated");
+    atls_feed_cipher(sv, "\x14\x03\x03\x00\x01\x01", 6, &taken);
+    rc = atls_handshake_step(sv);
+    atls_negotiated_info(sv, &is);
+    CHECK(rc == ATLS_ERR_PROTOCOL && is.alert_sent == 10, "a third change_cipher_spec refused: unexpected_message");
+    atls_conn_free(cl), atls_conn_free(sv);
+    {
+        static const uint8_t uc_fatal[] = {21, 3, 3, 0, 2, 2, 90}, lvl99[] = {21, 3, 3, 0, 2, 99, 90}, hs_warn[] = {21, 3, 3, 0, 2, 1, 40},
+                             uc3[] = {21, 3, 3, 0, 2, 1, 90, 21, 3, 3, 0, 2, 1, 90, 21, 3, 3, 0, 2, 1, 90};
+        struct { const uint8_t *rec; size_t len; int want, alert; const char *what; } al[] = {
+            {uc_fatal, 7, ATLS_ERR_ALERT, -1, "a fatal user_canceled ends the connection"},
+            {lvl99, 7, ATLS_ERR_PROTOCOL, 47, "alert level 99: illegal_parameter"},
+            {uc3, 14, ATLS_WANT_READ, -1, "two warning user_canceled ignored"},
+            {uc3, 21, ATLS_ERR_PROTOCOL, 10, "a third user_canceled refused"},
+            {hs_warn, 7, ATLS_ERR_ALERT, -1, "a warning handshake_failure is fatal in TLS 1.3"}};
+        for (i = 0; i < 5; i++) {
+            atls_conn_new_server(&sv, &sc);
+            atls_feed_cipher(sv, al[i].rec, al[i].len, &taken);
+            rc = atls_handshake_step(sv);
+            atls_negotiated_info(sv, &is);
+            CHECK(rc == al[i].want && (al[i].alert < 0 || is.alert_sent == al[i].alert), "%s: %d alert %d", al[i].what, rc, is.alert_sent);
+            atls_conn_free(sv);
+        }
+    }
+    /* a CertificateRequest of 40 schemes, Ed25519 last: the Ed25519 client certificate still goes */
+    cfgs(&cc, &sc);
+    sc.verify = ATLS_VERIFY_CLIENT, cc.identity = P.edcliid;
+    pair(&cl, &sv, &cc, &sc, "localhost");
+    atls_test_set(sv, 32, 0);
+    rc = run(cl, sv, &rc_c, &rc_s);
+    atls_negotiated_info(sv, &is);
+    CHECK(rc == 0 && is.client_auth && is.peer_verified && is.sig_scheme == 0x0807, "CertificateRequest of 40 schemes, Ed25519 40th: %d %d %s", rc_c, rc_s,
+          atls_conn_error(sv));
+    atls_conn_free(cl), atls_conn_free(sv);
+    /* after the handshake: 32 empty records pass, the 33rd fails; 32 KeyUpdates pass, data resets the count, the 33rd fails */
+    cfgs(&cc, &sc);
+    pair(&cl, &sv, &cc, &sc, "localhost");
+    run(cl, sv, &rc_c, &rc_s);
+    atls_test_set(cl, 64, 0);
+    for (i = 0; i < 32; i++) atls_write_plain(cl, "", 0, &taken);
+    move(cl, sv);
+    CHECK(atls_read_plain(sv, buf, sizeof buf, &got) == ATLS_WANT_READ, "32 empty records tolerated");
+    atls_write_plain(cl, "", 0, &taken);
+    move(cl, sv);
+    rc = atls_read_plain(sv, buf, sizeof buf, &got);
+    atls_negotiated_info(sv, &is);
+    CHECK(rc == ATLS_ERR_PROTOCOL && is.alert_sent == 10, "a 33rd empty record in a row refused: unexpected_message");
+    atls_conn_free(cl), atls_conn_free(sv);
+    pair(&cl, &sv, &cc, &sc, "localhost");
+    run(cl, sv, &rc_c, &rc_s);
+    for (i = 0; i < 32; i++) atls_key_update(cl, 0);
+    atls_write_plain(cl, "x", 1, &taken);
+    for (i = 0; i < 32; i++) atls_key_update(cl, 0);
+    move(cl, sv);
+    rc = atls_read_plain(sv, buf, sizeof buf, &got);
+    CHECK(rc == ATLS_OK && got == 1, "32 KeyUpdates, data, 32 KeyUpdates tolerated");
+    while (atls_read_plain(sv, buf, sizeof buf, &got) == ATLS_OK) {}
+    atls_key_update(cl, 0);
+    move(cl, sv);
+    rc = atls_read_plain(sv, buf, sizeof buf, &got);
+    atls_negotiated_info(sv, &is);
+    CHECK(rc == ATLS_ERR_PROTOCOL && is.alert_sent == 10, "a 33rd KeyUpdate in a row refused: unexpected_message");
+    atls_conn_free(cl), atls_conn_free(sv);
+    (void)ic;
 }
 
 static void test_tls_negative(void) {
@@ -1178,6 +1358,7 @@ static void test_tls_negative(void) {
     }
     atls_conn_free(cl), atls_conn_free(sv);
     CHECK(atls_conn_new_server(&sv, &cc) == ATLS_ERR_ARG, "server without an identity refused");
+    test_r1_tls();
     {
         uint16_t bad = 0x1304;
         cc.ciphers = &bad, cc.n_ciphers = 1;
@@ -1395,6 +1576,11 @@ static int write_pki(const char *dir) { /* public certificates only: no key leav
     n = pem(text, "CERTIFICATE", ec.der, ec.len), n += pem(text + n, "CERTIFICATE", ic.der, ic.len), put_file(dir, "expired.pem", text, n);
     n = pem(text, "CERTIFICATE", oc.der, oc.len), put_file(dir, "other.pem", text, n);
     put_file(dir, "leaf.der", lc.der, lc.len);
+    {
+        static uint8_t der[600];
+        size_t dl = unhex(R8448_CERT_DER, der);
+        n = pem(text, "CERTIFICATE", der, dl), put_file(dir, "rsa1024.pem", text, n);
+    }
     unmk(&rc), unmk(&ic), unmk(&lc), unmk(&ec), unmk(&oc);
     return fails ? 1 : 0;
 }
@@ -1418,6 +1604,25 @@ int main(int argc, char **argv) {
         uint8_t r1[64], r2[64], z[64];
         memset(z, 0, sizeof z);
         CHECK(atls_random(r1, 64) == ATLS_OK && atls_random(r2, 64) == ATLS_OK && memcmp(r1, r2, 64) && memcmp(r1, z, 64), "OS entropy");
+    }
+    { /* the DRBG of atls_rng_seed (WebAssembly's entropy): pinned, forward, reseedable, resettable */
+        uint8_t seed[32], a[48], b[48], c2[16], d[16];
+        int i;
+        for (i = 0; i < 32; i++) seed[i] = (uint8_t)i;
+        atls_rng_seed(NULL, 0);
+        CHECK(atls_drbg_bytes(a, 16) == ATLS_ERR_RNG, "DRBG before any seed: ATLS_ERR_RNG");
+        CHECK(atls_rng_seed(seed, 31) == ATLS_ERR_ARG && atls_rng_seed(NULL, 8) == ATLS_ERR_ARG && atls_rng_seed(seed, 0) == ATLS_ERR_ARG,
+              "DRBG first seed under 32 bytes refused");
+        CHECK(atls_rng_seed(seed, 32) == ATLS_OK && atls_drbg_bytes(a, 48) == ATLS_OK && atls_drbg_bytes(c2, 16) == ATLS_OK, "DRBG seeded");
+        CHECK(eqhex(a, 48, DRBG_OUT1) && eqhex(c2, 16, DRBG_OUT2), "DRBG known answers (SHAKE256 fast key erasure)");
+        atls_rng_seed(NULL, 0);
+        atls_rng_seed(seed, 32);
+        atls_drbg_bytes(b, 48);
+        CHECK(!memcmp(a, b, 48), "DRBG: the same seed, the same bytes");
+        CHECK(atls_rng_seed("more", 4) == ATLS_OK && atls_drbg_bytes(d, 16) == ATLS_OK && memcmp(d, c2, 16), "DRBG: mixed entropy changes the stream");
+        CHECK(atls_drbg_bytes(b, 48) == ATLS_OK && memcmp(a, b, 48), "DRBG: the state moves on");
+        CHECK(atls_rng_seed(NULL, 0) == ATLS_OK && atls_drbg_bytes(a, 16) == ATLS_ERR_RNG, "DRBG reset: ATLS_ERR_RNG again");
+        CHECK(atls_random(a, 16) == ATLS_OK, "atls_random still takes the OS source");
     }
     atls_set_rng(test_rng, NULL); /* from here on every run is the same, with every compiler */
     test_hashes();

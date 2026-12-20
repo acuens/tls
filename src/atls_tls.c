@@ -43,7 +43,7 @@ typedef struct dir {
 
 struct atls_conn {
     atls_config cfg;
-    int server, state, err, hrr, ccs_sent, min_rsa, replay, sent_sni, peer_verified, cr_seen, closed_read, closed_write, hash, alert_sent, alert_rcvd;
+    int server, state, err, hrr, ccs_sent, min_rsa, replay, sent_sni, ccs_rcvd, empty_app, ku_streak, uc_rcvd, cr_mask, peer_verified, cr_seen, closed_read, closed_write, hash, alert_sent, alert_rcvd;
     char why[160], host[256], sni[256], alpn[256];
     uint16_t suite, group, peer_scheme, share_groups[2], hrr_group;
     size_t n_share, hl, keylen;
@@ -59,8 +59,6 @@ struct atls_conn {
     atls_buf hs, out;
     atls_cert *peer[ATLS_MAX_CHAIN];
     size_t npeer;
-    uint16_t cr_algs[32];
-    size_t n_cr_algs;
     uint8_t *ticket;
     size_t ticket_len;
     uint32_t ku_sent, ku_rcvd, tickets, tseed;
@@ -563,6 +561,10 @@ static int send_client_hello(atls_conn *c) {
     if (c->host[0] && !atls_x509_parse_ip(c->host, ip, &iplen)) { /* server_name: DNS names only */
         size_t hn = atls_strlen(c->host);
         if (c->host[hn - 1] == '.') hn--;
+        if (!hn) { /* "." (refused at creation): never a 0-byte host_name */
+            atls_buf_free(&m);
+            return fail(c, ATLS_ERR_ARG, -1, "empty server name");
+        }
         atls_buf_u16(&m, 0);
         x = len_begin(&m, 2);
         l = len_begin(&m, 2);
@@ -727,6 +729,10 @@ static int recv_encrypted_extensions(atls_conn *c, rdr r) {
             atls_cpy(c->alpn, p.p, p.n);
             c->alpn[p.n] = 0;
         } else if (t == 0 || t == 10 || (t == 28 && c->replay)) { /* record_size_limit: only in RFC 8448 replays */
+            if (t == 10) {
+                rdr g = vec(&d, 2);
+                if (g.bad || d.n || !g.n || (g.n & 1)) return fail(c, ATLS_ERR_DECODE, A_DECODE, "malformed supported_groups");
+            }
             if (t == 0 && d.n) return fail(c, ATLS_ERR_DECODE, A_DECODE, "non-empty server_name acknowledgement");
             if (t == 0 && !c->sent_sni) return fail(c, ATLS_ERR_PROTOCOL, A_UNSUP_EXT, "server_name acknowledged but never sent");
         } else {
@@ -752,8 +758,11 @@ static int recv_cert_request(atls_conn *c, rdr r) {
         if (t == 13) {
             rdr l = vec(&d, 2);
             if (l.bad || d.n || !l.n || (l.n & 1)) return fail(c, ATLS_ERR_DECODE, A_DECODE, "malformed signature_algorithms");
-            c->n_cr_algs = 0;
-            while (l.n && c->n_cr_algs < 32) c->cr_algs[c->n_cr_algs++] = (uint16_t)u16r(&l);
+            c->cr_mask = 0;
+            while (l.n) { /* every entry: only the schemes this library signs with are kept */
+                unsigned a = u16r(&l);
+                c->cr_mask |= a == 0x0807 ? 1 : a == 0x0403 ? 2 : 0;
+            }
             have_algs = 1;
         }
     }
@@ -773,7 +782,7 @@ static int client_second_flight(atls_conn *c) {
     send_ccs(c);
     if (c->cr_seen) {
         const atls_identity *id = c->cfg.identity;
-        int ok = id && has_u16(c->cr_algs, c->n_cr_algs, own_scheme(id));
+        int ok = id && (c->cr_mask & (own_scheme(id) == 0x0807u ? 1 : 2));
         if ((rc = send_certificate(c, ok ? id : 0, 0, 0)) != 0) return rc;
         if (ok && (rc = send_cert_verify(c, id)) != 0) return rc;
     }
@@ -862,7 +871,8 @@ static int recv_client_hello(atls_conn *c, rdr r, const uint8_t *raw, size_t raw
             rdr list = vec(&d, 2);
             unsigned type = u8r(&list);
             rdr name = vec(&list, 2);
-            if (d.n || list.bad || name.bad || type != 0 || !name.n || name.n > 255) return fail(c, ATLS_ERR_DECODE, A_DECODE, "malformed server_name");
+            if (d.n || list.bad || list.n || name.bad || type != 0 || !name.n || name.n > 255)
+                return fail(c, ATLS_ERR_DECODE, A_DECODE, "malformed server_name");
             for (i = 0; i < name.n; i++)
                 if (name.p[i] < 0x21 || name.p[i] > 0x7e) return fail(c, ATLS_ERR_DECODE, A_ILLEGAL, "server_name is not a host name");
             atls_cpy(c->sni, name.p, name.n);
@@ -887,12 +897,27 @@ static int recv_client_hello(atls_conn *c, rdr r, const uint8_t *raw, size_t raw
         while (a.n) ok |= u16r(&a) == scheme;
         if (!ok) return fail(c, ATLS_ERR_HANDSHAKE, A_HANDSHAKE, "no common signature scheme");
     }
+    { /* every share well-formed, its group offered in supported_groups, no group twice (RFC 8446 4.2.8) */
+        rdr s = shares;
+        while (s.n) {
+            unsigned g = u16r(&s);
+            rdr ke = vec(&s, 2), t = rdr_of(shares.p, (size_t)(s.p - shares.p) - 4 - ke.n), cg = cgroups;
+            int listed = 0;
+            if (s.bad || ke.bad || !ke.n) return fail(c, ATLS_ERR_DECODE, A_DECODE, "malformed key share");
+            while (cg.n) listed |= u16r(&cg) == g;
+            if (!listed) return fail(c, ATLS_ERR_PROTOCOL, A_ILLEGAL, "key_share for a group not in supported_groups");
+            while (t.n) {
+                unsigned g2 = u16r(&t);
+                vec(&t, 2);
+                if (g2 == g) return fail(c, ATLS_ERR_PROTOCOL, A_ILLEGAL, "duplicate key_share group");
+            }
+        }
+    }
     for (i = 0; i < ng && !group; i++) { /* a share for the server's preferred group */
         rdr s = shares;
         while (s.n) {
             unsigned g = u16r(&s);
             rdr ke = vec(&s, 2);
-            if (s.bad || ke.bad || !ke.n) return fail(c, ATLS_ERR_DECODE, A_DECODE, "malformed key share");
             if (g == groups[i] && !group) group = g, share = ke.p, share_len = ke.n;
         }
     }
@@ -964,7 +989,15 @@ static int recv_client_hello(atls_conn *c, rdr r, const uint8_t *raw, size_t raw
         e = len_begin(&m, 2);
         atls_buf_u16(&m, 13);
         j = len_begin(&m, 2);
-        put_sigalgs(&m, N_CV_SIGALGS);
+        if (c->test & 32) { /* tests: 39 schemes this library never signs with, then Ed25519 last */
+            size_t l = len_begin(&m, 2);
+            unsigned k;
+            for (k = 0; k < 39; k++) atls_buf_u16(&m, 0x0901 + k);
+            atls_buf_u16(&m, 0x0807);
+            len_end(&m, l, 2);
+        } else {
+            put_sigalgs(&m, N_CV_SIGALGS);
+        }
         len_end(&m, j, 2);
         len_end(&m, e, 2);
         len_end(&m, h, 3);
@@ -1089,6 +1122,7 @@ static int handle(atls_conn *c, unsigned type, const uint8_t *raw, size_t len) {
         if (type == 24) {
             unsigned req = u8r(&r);
             if (r.bad || r.n || req > 1) return fail(c, ATLS_ERR_DECODE, r.bad || r.n ? A_DECODE : A_ILLEGAL, "malformed KeyUpdate");
+            if (++c->ku_streak > 32) return fail(c, ATLS_ERR_PROTOCOL, A_UNEXPECTED, "too many consecutive KeyUpdate messages");
             key_update_dir(c, &c->rd);
             c->ku_rcvd++;
             if (req && !c->closed_write) return send_key_update(c, 0);
@@ -1142,12 +1176,13 @@ static int one_record(atls_conn *c) {
     if (c->rec_len || c->in_len < 5) return 0;
     type = h[0], len = (size_t)h[3] << 8 | h[4];
     if (len > REC_CIPHER || (!c->rd.on && len > REC_PLAIN)) return fail(c, ATLS_ERR_LIMIT, A_OVERFLOW, "record too long");
-    if (h[1] != 3) return fail(c, ATLS_ERR_DECODE, A_DECODE, "not a TLS record");
+    if (h[1] != 3 || h[2] > 4) return fail(c, ATLS_ERR_DECODE, A_DECODE, "not a TLS record");
     if (c->in_len < 5 + len) return 0;
     c->rec_in++;
     if (type == 20) { /* middlebox compatibility: dropped during the handshake */
         if (c->state == ST_DONE || (c->state == S_WAIT_CH && !c->hrr) || len != 1 || body[0] != 1 || c->hs.n)
             return fail(c, ATLS_ERR_PROTOCOL, A_UNEXPECTED, "unexpected change_cipher_spec");
+        if (++c->ccs_rcvd > 2) return fail(c, ATLS_ERR_PROTOCOL, A_UNEXPECTED, "too many change_cipher_spec");
         drop_record(c, 5 + len);
         return 1;
     }
@@ -1185,10 +1220,13 @@ static int one_record(atls_conn *c) {
     }
     if (type == 21) {
         if (n != 2) return fail(c, ATLS_ERR_DECODE, A_DECODE, "malformed alert");
-        if (body[1] == A_CLOSE) {
+        if (body[0] != 1 && body[0] != 2) return fail(c, ATLS_ERR_PROTOCOL, A_ILLEGAL, "invalid alert level");
+        if (body[1] == A_CLOSE) { /* warning or fatal: either ends the stream */
             c->closed_read = 1;
             c->alert_rcvd = 0;
-        } else if (body[1] != A_USER_CANCELED) {
+        } else if (body[1] == A_USER_CANCELED && body[0] == 1) { /* a warning, ignored twice at most */
+            if (++c->uc_rcvd > 2) return fail(c, ATLS_ERR_PROTOCOL, A_UNEXPECTED, "too many user_canceled alerts");
+        } else { /* RFC 8446 6: every other alert is fatal, whatever its level */
             c->alert_rcvd = body[1];
             c->closed_read = 1;
             drop_record(c, 5 + len);
@@ -1202,7 +1240,12 @@ static int one_record(atls_conn *c) {
         if (c->closed_read) return fail(c, ATLS_ERR_PROTOCOL, A_UNEXPECTED, "application data after close_notify");
         c->app_off = 5, c->app_end = 5 + n, c->rec_len = 5 + len;
         c->app_in += n;
-        if (!n) c->rec_len = 0, drop_record(c, 5 + len);
+        if (n) {
+            c->empty_app = 0, c->ku_streak = 0;
+        } else {
+            if (++c->empty_app > 32) return fail(c, ATLS_ERR_PROTOCOL, A_UNEXPECTED, "too many empty records");
+            c->rec_len = 0, drop_record(c, 5 + len);
+        }
         return 1;
     }
     return fail(c, ATLS_ERR_PROTOCOL, A_UNEXPECTED, "unknown record type");
@@ -1264,7 +1307,7 @@ int atls_conn_new_client(atls_conn **out, const atls_config *cfg, const char *se
     size_t n = server_name ? atls_strlen(server_name) : 0, i;
     const uint16_t *groups;
     size_t ng;
-    if (n > 253 || (server_name && !n)) return ATLS_ERR_ARG;
+    if (n > 253 || (server_name && !n) || (n == 1 && server_name[0] == '.')) return ATLS_ERR_ARG; /* "." would be a 0-byte SNI */
     if (!n && cfg && cfg->verify != ATLS_VERIFY_NONE) return ATLS_ERR_ARG; /* verifying a chain without a name proves nothing */
     for (i = 0; i < n; i++)
         if ((unsigned char)server_name[i] < 0x21 || (unsigned char)server_name[i] > 0x7e) return ATLS_ERR_ARG;
@@ -1405,6 +1448,8 @@ int atls_write_plain(atls_conn *c, const void *data, size_t n, size_t *taken) {
     if (c->err) return c->err;
     if (c->state != ST_DONE || c->closed_write) return ATLS_ERR_STATE;
     maxf = c->cfg.max_fragment && c->cfg.max_fragment < REC_PLAIN ? c->cfg.max_fragment : REC_PLAIN;
+    c->ku_streak = 0;
+    if (!n && (c->test & 64)) return send_record(c, 23, p, 0); /* tests: an empty record */
     while (done < n && c->out.n < OUT_SOFT) {
         size_t k = n - done < maxf ? n - done : maxf;
         int rc = send_record(c, 23, p + done, k);

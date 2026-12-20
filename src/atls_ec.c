@@ -159,6 +159,7 @@ static int to_affine(const ec *c, const pt *p, uint8_t *x, uint8_t *y) {
     if (x) atls_bn_encode(x, c->sz, t, c->n);
     fmul(c, t, p->y, zi), fmul(c, t, t, o);
     if (y) atls_bn_encode(y, c->sz, t, c->n);
+    atls_wipe(t, sizeof t), atls_wipe(zi, sizeof zi); /* t held the x of an ECDH secret */
     return ATLS_OK;
 }
 

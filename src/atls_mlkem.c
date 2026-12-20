@@ -278,7 +278,7 @@ int atls_mlkem768_decaps(uint8_t ss[32], const uint8_t ct[1088], const uint8_t d
     atls_sha3_ctx c;
     int i;
     atls_sha3_256(dk + 1152, 1184, h); /* the hash check */
-    if (atls_cmp(h, dk + 2336, 32)) return ATLS_ERR_DECODE;
+    if (!atls_ct_eq(h, dk + 2336, 32)) return ATLS_ERR_DECODE;
     pke_decrypt(in, dk, ct);
     atls_cpy(in + 32, dk + 2336, 32);
     atls_sha3_512(in, 64, g);                     /* (K', r') = G(m' || h) */

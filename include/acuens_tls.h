@@ -55,14 +55,19 @@ const char *atls_strerror(int code);
 
 /* ------------------------------------------------------------------ utilities */
 
-int atls_random(void *dst, size_t n); /* the OS CSPRNG, or the callback of atls_set_rng */
+int atls_random(void *dst, size_t n); /* the callback of atls_set_rng, else the OS CSPRNG, else the seeded DRBG */
 /* fn fills dst with n random bytes and returns 0. NULL restores the OS source. */
 void atls_set_rng(int (*fn)(void *ctx, void *dst, size_t n), void *ctx);
 int atls_ct_eq(const void *a, const void *b, size_t n); /* 1 equal, 0 not; constant time */
 void atls_wipe(void *p, size_t n);                      /* zeroes, not optimized away */
 /* every allocation of the library; NULL functions restore malloc / free */
 void atls_set_allocator(void *(*alloc_fn)(void *ctx, size_t n), void (*free_fn)(void *ctx, void *p), void *ctx);
-void atls_free(void *p); /* memory the library handed out (atls_pem_next) */
+void *atls_alloc(size_t n); /* memory from the library's allocator (WebAssembly hosts: buffers in linear memory) */
+void atls_free(void *p);    /* memory the library handed out (atls_alloc, atls_pem_next) */
+/* Seed the built-in forward-secure DRBG for targets without an OS CSPRNG (WebAssembly).
+ * First call requires n >= 32 bytes; subsequent calls mix additional entropy (n > 0).
+ * Passing (NULL, 0) wipes and resets the DRBG state. Native OS targets still prefer the OS CSPRNG. */
+int atls_rng_seed(const void *seed, size_t n);
 
 /* ------------------------------------------------------------------ hashes */
 

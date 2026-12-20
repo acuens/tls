@@ -20,6 +20,7 @@
 #   SANITIZE=0  skip the sanitizer builds of test_tls
 #   FUZZ        mutations per parser in test_tls. Default: 5000
 #   OPENSSL     the openssl for test/openssl_parity.py. Default: openssl on PATH (none: the parity audit is skipped)
+#   NODE        the node for test/wasm_host.mjs (audit wasm). Default: node on PATH (none: skipped)
 #   AUDIT_IDENTITY=0  audit privacy without checking commit authors
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -326,7 +327,13 @@ audit() {
             if [ "${AUDIT_IDENTITY:-1}" = 0 ]; then "$py" -I test/audit.py --privacy . --any-author
             else "$py" -I test/audit.py --privacy .; fi ;;
         arm64) arm64_check ;;
-        wasm) if build_wasm; then "$py" -I test/audit.py --wasm build/acuens_tls.wasm --wasm-max "$MAX_WASM"; fi ;;
+        wasm)
+            if build_wasm; then
+                "$py" -I test/audit.py --wasm build/acuens_tls.wasm --wasm-max "$MAX_WASM"
+                # the module in a real engine: no import, atls_alloc, entropy through atls_rng_seed, the self-test
+                if command -v "${NODE:-node}" >/dev/null 2>&1; then "${NODE:-node}" test/wasm_host.mjs build/acuens_tls.wasm
+                else echo "wasm_host: skipped (no node: set NODE)"; fi
+            fi ;;
         all)
             audit binaries
             "$py" -I test/audit.py --source . --workflows .github/workflows

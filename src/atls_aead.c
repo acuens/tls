@@ -91,7 +91,9 @@ static uint32_t sub_word(uint32_t x) {
     ortho(q);
     sbox(q);
     ortho(q);
-    return (uint32_t)q[0];
+    x = (uint32_t)q[0];
+    atls_wipe(q, sizeof q);
+    return x;
 }
 
 static unsigned keysched(uint64_t *sk, const uint8_t *key, size_t klen) {
@@ -124,6 +126,7 @@ static unsigned keysched(uint64_t *sk, const uint8_t *key, size_t klen) {
                   (q[3] & 0x8888888888888888ull);
         comp[j + 1] = (q[4] & 0x1111111111111111ull) | (q[5] & 0x2222222222222222ull) | (q[6] & 0x4444444444444444ull) |
                       (q[7] & 0x8888888888888888ull);
+        atls_wipe(q, sizeof q);
     }
     for (u = 0, v = 0; u < (rounds + 1) << 1; u++, v += 4) { /* expand: each bit to four */
         uint64_t x0 = comp[u] & 0x1111111111111111ull, x1 = (comp[u] & 0x2222222222222222ull) >> 1,

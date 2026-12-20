@@ -6,7 +6,7 @@
 | --- | --- |
 | `include/acuens_tls.h` | the whole public API; `<stddef.h>` and `<stdint.h>` only |
 | `src/atls_internal.h` | what the sources share: byte order, buffers, DER slices, big numbers, `struct atls_cert` |
-| `src/atls_util.c` | the allocator hook, the entropy hook, `atls_ct_eq`, `atls_wipe`, error strings, table-free base64 |
+| `src/atls_util.c` | the allocator hook, the entropy hook, the seeded DRBG, `atls_ct_eq`, `atls_wipe`, error strings, table-free base64 |
 | `src/atls_os.c` | the only platform code: entropy, clocks, system roots; the wasm32 allocator |
 | `src/atls_sha2.c`, `atls_sha3.c` | SHA-2, the hash dispatcher, HMAC, HKDF, PBKDF2; Keccak, SHA-3, SHAKE |
 | `src/atls_aead.c` | bitsliced AES, GHASH, GCM, ChaCha20, Poly1305 |
@@ -87,5 +87,11 @@ unknown_ca, certificate_required, no_application_protocol.
 
 `--target=wasm32 -nostdlib -mbulk-memory`: memory functions are compiler built-ins (memory.copy,
 memory.fill), the allocator in `atls_os.c` grows memory with `memory.grow`, there is no clock (pass
-`atls_config.now`) and no entropy until the host installs `atls_set_rng`. Every public function is
-exported, nothing is imported; `./build.sh audit wasm` checks both and the size.
+`atls_config.now`) and no OS entropy. A host with no way to pass a C function pointer seeds the
+built-in DRBG instead: `atls_rng_seed` (at least 32 bytes first, any later call mixes more in, `NULL, 0`
+resets) runs SHAKE256 over "atls-seed", the key and the seed; every request (`atls_drbg_bytes`, which
+`atls_random` uses when the OS has no source) squeezes the next key before the output (fast key
+erasure: earlier output cannot be recomputed from a later state). Buffers come from `atls_alloc`.
+Every public function is exported, nothing is imported; `./build.sh audit wasm` checks both and the
+size, and with `node` on the path runs `test/wasm_host.mjs`: the module in V8 with no import object,
+seeded from `crypto.getRandomValues`, then the self-test.

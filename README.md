@@ -6,7 +6,7 @@ Cryptography, X.509 and TLS 1.3 in pure C99, from scratch: no OpenSSL, BoringSSL
 SChannel or WinHTTP, no third-party code, not even libm, and no socket. One static library
 (`libacuens_tls.a`), one header (`include/acuens_tls.h`, which includes only `<stddef.h>` and
 `<stdint.h>`), one CLI (`acuens-tls`, about 150 KB), and the same sources as a wasm32 module of
-about 105 KB that imports nothing. TLS is Sans-I/O: the caller moves ciphertext in and out, so
+about 107 KB that imports nothing. TLS is Sans-I/O: the caller moves ciphertext in and out, so
 one core serves event loops, threads, WebAssembly hosts and plain blocking callbacks.
 
 * **Post-quantum first**: X25519MLKEM768 (RFC 10024: ML-KEM-768 first, X25519 second; client
@@ -69,7 +69,9 @@ for (;;) {                       /* your socket, your event loop: acuens/tls onl
 ```
 
 Link `libacuens_tls.a` (Windows: and `-lbcrypt`; Linux: libc only). For WebAssembly, build
-`./build.sh wasm` and give the module entropy with `atls_set_rng`.
+`./build.sh wasm`: the module imports nothing; take buffers from `atls_alloc` (free them with
+`atls_free`) and seed its DRBG once with `atls_rng_seed` (at least 32 bytes, for example from
+`crypto.getRandomValues`). C hosts can install a callback with `atls_set_rng` instead.
 
 ## Build and check
 
