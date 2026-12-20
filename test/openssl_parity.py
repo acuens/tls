@@ -282,7 +282,7 @@ def vs_client(a, p, name, cli_args, peer_args, want, lines=("hello from openssl"
         if keyupdate and i == 1:
             cli.stdin.write(b"K\n")
             cli.stdin.flush()
-            time.sleep(0.3)
+            err.wait_for(b"KEYUPDATE")
         cli.stdin.write(ln.encode() + b"\n")
         cli.stdin.flush()
         if out.wait_for(ln[::-1].encode() + b"\n"):
