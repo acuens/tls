@@ -55,12 +55,15 @@ equal, no extension twice, no byte after the certificate, the whole tree at most
 extensions: basic constraints, key usage, extended key usage, subject alternative names, key
 identifiers, name constraints (DNS and IP subtrees, IP bases of 8 or 32 bytes, no minimum or
 maximum; any other subtree type fails). The authority key identifier holds [0], [1] and [2] in that
-order and nothing else; a PKCS #8 key holds nothing after its attributes and (version 1) public
-key. This is the WebPKI subset of RFC 5280 path validation: the policy extensions are checked as
-DER but never processed (no policy tree), so a critical certificatePolicies, policyMappings,
-policyConstraints or inhibitAnyPolicy fails like any extension this library does not enforce
-(RFC 5280 4.2); non-critical ones pass. An unknown critical extension is remembered and fails
-verification, so `inspect-cert` can still show the certificate.
+order and nothing else, [1] and [2] together or not at all (RFC 5280 A.2). A GeneralName, there and
+in subject alternative names, is one of the nine RFC 5280 forms: IA5 text, a visible DNS name, a
+4- or 16-byte address, an OID, or non-empty DER (a directory name holds exactly one Name). A PKCS #8
+key holds nothing after its attributes and (version 1) public key, a BIT STRING of at least one
+byte with its unused bits zero. This is the WebPKI subset of RFC 5280 path validation: the policy
+extensions are checked as DER but never processed (no policy tree), so a critical
+certificatePolicies, policyMappings, policyConstraints or inhibitAnyPolicy fails like any extension
+this library does not enforce (RFC 5280 4.2); non-critical ones pass. An unknown critical extension
+is remembered and fails verification, so `inspect-cert` can still show the certificate.
 
 `atls_x509_verify_chain` checks the leaf (time, extended key usage, digitalSignature, host), then
 searches depth first from the leaf: trust anchors first, then the other certificates passed, in

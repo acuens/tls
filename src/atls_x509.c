@@ -215,22 +215,36 @@ static int named_bits(atls_slice v, unsigned *out) { /* a DER named BIT STRING (
     return ATLS_OK;
 }
 
-static int general_names(atls_slice v) { /* SEQUENCE SIZE (1..MAX) OF GeneralName: the shapes of DNS and IP */
-    atls_slice s, g;
+static int name_ok(atls_slice v);
+
+static int general_name_list(atls_slice s) { /* GeneralNames content (RFC 5280 4.2.1.6): one or more, each one of the nine CHOICEs */
+    atls_slice g, y, z;
     unsigned tag;
     size_t i;
-    if (atls_der_get(&v, 0x30, &s) || v.n || !s.n) return ATLS_ERR_DECODE;
+    if (!s.n) return ATLS_ERR_DECODE;
     while (s.n) {
         if (atls_der_next(&s, &tag, &g)) return ATLS_ERR_DECODE;
-        if (tag == 0x82) {
-            if (!g.n) return ATLS_ERR_DECODE;
+        y = g;
+        if (tag == 0xa0 || tag == 0xa3 || tag == 0xa4 || tag == 0xa5) { /* otherName, x400Address, directoryName, ediPartyName */
+            if (!g.n || atls_der_check(g.p, g.n, 8) || (tag == 0xa4 && (atls_der_get(&y, 0x30, &z) || y.n || name_ok(z))))
+                return ATLS_ERR_DECODE; /* directoryName: EXPLICIT, exactly one Name */
+        } else if (tag == 0x81 || tag == 0x82 || tag == 0x86) { /* rfc822Name, URI: IA5String; dNSName: visible, not empty */
+            if (tag == 0x82 && !g.n) return ATLS_ERR_DECODE;
             for (i = 0; i < g.n; i++)
-                if (g.p[i] < 0x21 || g.p[i] > 0x7e) return ATLS_ERR_DECODE;
-        } else if (tag == 0x87 && g.n != 4 && g.n != 16) {
-            return ATLS_ERR_DECODE;
+                if (g.p[i] > 0x7f || (tag == 0x82 && (g.p[i] < 0x21 || g.p[i] > 0x7e))) return ATLS_ERR_DECODE;
+        } else if (tag == 0x87) { /* iPAddress */
+            if (g.n != 4 && g.n != 16) return ATLS_ERR_DECODE;
+        } else if (tag != 0x88 || !g.n || (g.p[g.n - 1] & 0x80)) {
+            return ATLS_ERR_DECODE; /* registeredID: an OID; any other tag is no GeneralName */
         }
     }
     return ATLS_OK;
+}
+
+static int general_names(atls_slice v) { /* subjectAltName: SEQUENCE SIZE (1..MAX) OF GeneralName */
+    atls_slice s;
+    if (atls_der_get(&v, 0x30, &s) || v.n) return ATLS_ERR_DECODE;
+    return general_name_list(s);
 }
 
 static int parse_ext(atls_cert *c, atls_slice oid, int critical, atls_slice v) {
@@ -278,12 +292,14 @@ static int parse_ext(atls_cert *c, atls_slice oid, int critical, atls_slice v) {
         return ATLS_OK;
     }
     if (atls_oid_is(oid, OID_AKI)) { /* RFC 5280 4.2.1.1: [0] keyIdentifier, [1] authorityCertIssuer, [2] serial; nothing else */
+        int has1, has2;
         if (atls_der_get(&v, 0x30, &s) || v.n) return ATLS_ERR_DECODE;
         if ((r = atls_der_opt(&s, 0x80, &c->aki)) < 0) return r;
-        if ((r = atls_der_opt(&s, 0xa1, &x)) < 0 || (r && (!x.n || atls_der_check(x.p, x.n, 8)))) return ATLS_ERR_DECODE;
-        if ((r = atls_der_opt(&s, 0x82, &x)) < 0 ||
-            (r && (!x.n || (x.n > 1 && ((!x.p[0] && !(x.p[1] & 0x80)) || (x.p[0] == 0xff && (x.p[1] & 0x80)))))))
+        if ((has1 = atls_der_opt(&s, 0xa1, &x)) < 0 || (has1 && general_name_list(x))) return ATLS_ERR_DECODE;
+        if ((has2 = atls_der_opt(&s, 0x82, &x)) < 0 ||
+            (has2 && (!x.n || (x.n > 1 && ((!x.p[0] && !(x.p[1] & 0x80)) || (x.p[0] == 0xff && (x.p[1] & 0x80)))))))
             return ATLS_ERR_DECODE; /* the serial: a minimal INTEGER */
+        if (has1 != has2) return ATLS_ERR_DECODE; /* RFC 5280 A.2: the issuer and the serial together or not at all */
         return s.n ? ATLS_ERR_DECODE : ATLS_OK; /* the issuer name and serial forms are not used */
     }
     if (atls_oid_is(oid, OID_NC)) {
@@ -1192,8 +1208,9 @@ static int parse_key(const uint8_t *der, size_t len, int *type, uint8_t *priv) {
     if (atls_der_get(&s, 0x30, &alg) || atls_der_get(&alg, 0x06, &oid) || atls_der_get(&s, 0x04, &inner)) return ATLS_ERR_DECODE;
     /* RFC 5208 5 / RFC 5958 2: version 0 or 1, [0] attributes, then (version 1) [1] publicKey; nothing more */
     if ((r = atls_der_opt(&s, 0xa0, &x)) < 0 || (r && atls_der_check(x.p, x.n, 8))) return ATLS_ERR_DECODE;
-    if (ver == 1 && (r = atls_der_opt(&s, 0x81, &x)) != 0 && (r < 0 || !x.n || x.p[0] > 7 || (x.n == 1 && x.p[0])))
-        return ATLS_ERR_DECODE;
+    if (ver == 1 && (r = atls_der_opt(&s, 0x81, &x)) != 0 &&
+        (r < 0 || x.n < 2 || x.p[0] > 7 || (x.p[0] && (x.p[x.n - 1] & ((1u << x.p[0]) - 1u)))))
+        return ATLS_ERR_DECODE; /* publicKey: a BIT STRING of at least one byte, its unused bits zero (X.690 11.2.1) */
     if (s.n) return ATLS_ERR_DECODE;
     if (atls_oid_is(oid, OID_ED25519)) {
         if (alg.n || atls_der_get(&inner, 0x04, &x) || inner.n || x.n != 32) return ATLS_ERR_DECODE;

@@ -558,6 +558,25 @@ static int vfy(atls_trust *t, cert *const *list, size_t n, const char *host, int
     return atls_x509_verify_chain(t, chain, n, host, now, purpose, NULL);
 }
 
+/* parse a self-signed certificate carrying one more extension: oid (5 DER bytes), value SEQUENCE { body } */
+static int ext_parse(const key *k, const char *oid, const void *body, size_t n) {
+    uint8_t d[200], *der = NULL;
+    size_t len = 0;
+    atls_certgen g;
+    atls_cert *pc = NULL;
+    int rc;
+    memcpy(d, body, n);
+    n = tlv(d, 0x30, d, n), n = tlv(d, 0x04, d, n);
+    memmove(d + 5, d, n), memcpy(d, oid, 5), n += 5;
+    n = tlv(d, 0x30, d, n);
+    g = G("ext", k, NULL, k, 0), g.ext = d, g.ext_len = n;
+    if (atls_certgen_make(&der, &len, &g) != ATLS_OK) return 1;
+    rc = atls_x509_parse(&pc, der, len);
+    atls_x509_free(pc);
+    atls_free(der);
+    return rc;
+}
+
 static void b64(const uint8_t *in, size_t n, char *out) {
     static const char a[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     size_t i, o = 0;
@@ -975,6 +994,104 @@ static void test_x509(void) {
             atls_identity_free(id);
         }
     }
+#define LIT(s) s, sizeof(s) - 1
+#define AKI_DIR "\xa1\x13\xa4\x11\x30\x0f\x31\x0d\x30\x0b\x06\x03\x55\x04\x03\x0c\x04" "test"
+#define AKI_SER "\x82\x01\x01"
+    { /* AKI [1]: GeneralNames, each one of the nine forms (RFC 5280 4.2.1.6); [1] and [2] together or neither (A.2) */
+        static const struct { const char *b; size_t n; int want; const char *what; } ak[] = {
+            {LIT(""), ATLS_OK, "[0] alone"},
+            {LIT(AKI_DIR AKI_SER), ATLS_OK, "[0] [1] directoryName [2]"},
+            {LIT("\xa1\x05\x82\x03" "a.b" AKI_SER), ATLS_OK, "[1] dNSName"},
+            {LIT("\xa1\x07\x81\x05" "a@b.c" AKI_SER), ATLS_OK, "[1] rfc822Name"},
+            {LIT("\xa1\x05\x86\x03" "u:x" AKI_SER), ATLS_OK, "[1] uniformResourceIdentifier"},
+            {LIT("\xa1\x06\x87\x04\x7f\x00\x00\x01" AKI_SER), ATLS_OK, "[1] iPAddress"},
+            {LIT("\xa1\x05\x88\x03\x2a\x03\x04" AKI_SER), ATLS_OK, "[1] registeredID"},
+            {LIT("\xa1\x0c\xa0\x0a\x06\x03\x2a\x03\x04\xa0\x03\x0c\x01" "x" AKI_SER), ATLS_OK, "[1] otherName"},
+            {LIT("\xa1\x04\xa3\x02\x30\x00" AKI_SER), ATLS_OK, "[1] x400Address"},
+            {LIT("\xa1\x07\xa5\x05\xa1\x03\x0c\x01" "x" AKI_SER), ATLS_OK, "[1] ediPartyName"},
+            {LIT("\xa1\x0b\x82\x03" "a.b" "\x87\x04\x7f\x00\x00\x01" AKI_SER), ATLS_OK, "[1] two names"},
+            {LIT("\xa1\x02\x05\x00" AKI_SER), ATLS_ERR_DECODE, "[1] holding a NULL"},
+            {LIT(AKI_DIR), ATLS_ERR_DECODE, "[1] without [2]"},
+            {LIT(AKI_SER), ATLS_ERR_DECODE, "[2] without [1]"},
+            {LIT(AKI_DIR AKI_SER "\x05\x00"), ATLS_ERR_DECODE, "a NULL after [2]"},
+            {LIT("\xa1\x00" AKI_SER), ATLS_ERR_DECODE, "[1] empty"},
+            {LIT("\xa1\x03\x02\x01\x01" AKI_SER), ATLS_ERR_DECODE, "[1] holding an INTEGER"},
+            {LIT("\xa1\x03\x80\x01\x00" AKI_SER), ATLS_ERR_DECODE, "[1] primitive [0]"},
+            {LIT("\xa1\x03\x84\x01\x00" AKI_SER), ATLS_ERR_DECODE, "[1] primitive [4]"},
+            {LIT("\xa1\x04\xa2\x02\x04\x00" AKI_SER), ATLS_ERR_DECODE, "[1] constructed [2]"},
+            {LIT("\xa1\x03\x89\x01\x00" AKI_SER), ATLS_ERR_DECODE, "[1] tag [9]"},
+            {LIT("\xa1\x02\x82\x00" AKI_SER), ATLS_ERR_DECODE, "[1] empty dNSName"},
+            {LIT("\xa1\x05\x82\x03" "a b" AKI_SER), ATLS_ERR_DECODE, "[1] dNSName with a space"},
+            {LIT("\xa1\x03\x81\x01\x80" AKI_SER), ATLS_ERR_DECODE, "[1] rfc822Name not ASCII"},
+            {LIT("\xa1\x03\x86\x01\xff" AKI_SER), ATLS_ERR_DECODE, "[1] URI not ASCII"},
+            {LIT("\xa1\x07\x87\x05\x01\x02\x03\x04\x05" AKI_SER), ATLS_ERR_DECODE, "[1] iPAddress of 5 bytes"},
+            {LIT("\xa1\x04\x88\x02\x2a\x83" AKI_SER), ATLS_ERR_DECODE, "[1] registeredID unterminated"},
+            {LIT("\xa1\x02\x88\x00" AKI_SER), ATLS_ERR_DECODE, "[1] registeredID empty"},
+            {LIT("\xa1\x02\xa0\x00" AKI_SER), ATLS_ERR_DECODE, "[1] otherName empty"},
+            {LIT("\xa1\x04\xa3\x02\x05\x01" AKI_SER), ATLS_ERR_DECODE, "[1] x400Address not DER"},
+            {LIT("\xa1\x02\xa4\x00" AKI_SER), ATLS_ERR_DECODE, "[1] directoryName empty"},
+            {LIT("\xa1\x04\xa4\x02\x05\x00" AKI_SER), ATLS_ERR_DECODE, "[1] directoryName not a Name"},
+            {LIT("\xa1\x06\xa4\x04\x30\x00\x30\x00" AKI_SER), ATLS_ERR_DECODE, "[1] directoryName of two Names"},
+            {LIT("\xa1\x06\xa4\x04\x30\x02\x31\x00" AKI_SER), ATLS_ERR_DECODE, "[1] directoryName with an empty RDN"},
+            {LIT("\xa1\x07\x82\x03" "a.b" "\x05\x00" AKI_SER), ATLS_ERR_DECODE, "[1] a name, then a NULL"}};
+        /* subjectAltName shares the GeneralName rules */
+        static const struct { const char *b; size_t n; int want; const char *what; } sn[] = {
+            {LIT("\x81\x05" "a@b.c"), ATLS_OK, "rfc822Name"},
+            {LIT("\x86\x03" "u:x"), ATLS_OK, "uniformResourceIdentifier"},
+            {LIT("\x88\x03\x2a\x03\x04"), ATLS_OK, "registeredID"},
+            {LIT("\xa4\x11\x30\x0f\x31\x0d\x30\x0b\x06\x03\x55\x04\x03\x0c\x04" "test"), ATLS_OK, "directoryName"},
+            {LIT("\x82\x03" "a.b" "\x05\x00"), ATLS_ERR_DECODE, "a dNSName, then a NULL"},
+            {LIT("\x84\x01\x00"), ATLS_ERR_DECODE, "primitive [4]"},
+            {LIT("\x81\x01\x80"), ATLS_ERR_DECODE, "rfc822Name not ASCII"},
+            {LIT(""), ATLS_ERR_DECODE, "no name"}};
+        uint8_t keyid[20];
+        size_t k;
+        memset(keyid, 0x42, sizeof keyid);
+        for (k = 0; k < sizeof ak / sizeof *ak; k++) {
+            uint8_t d[128];
+            size_t n = tlv(d, 0x80, keyid, 20);
+            memcpy(d + n, ak[k].b, ak[k].n), n += ak[k].n;
+            CHECK(ext_parse(&lk, "\x06\x03\x55\x1d\x23", d, n) == ak[k].want, "AKI %s", ak[k].what);
+        }
+        for (k = 0; k < sizeof sn / sizeof *sn; k++)
+            CHECK(ext_parse(&lk, "\x06\x03\x55\x1d\x11", sn[k].b, sn[k].n) == sn[k].want, "subjectAltName %s", sn[k].what);
+    }
+    { /* OneAsymmetricKey version 1 (RFC 5958 2): [1] publicKey optional; when present a BIT STRING of at least one
+         byte, its unused bits zero (X.690 11.2.1) */
+        static const struct { const char *t; size_t n; int want; const char *what; } pk[] = {
+            {LIT(""), ATLS_OK, "none"},
+            {LIT("\xa0\x07\x30\x05\x06\x03\x2a\x03\x04\x81\x02\x00\x07"), ATLS_OK, "after [0] attributes"},
+            {LIT("\x81\x02\x01\xfe"), ATLS_OK, "1 unused bit, zero"},
+            {LIT("\x81\x02\x07\x80"), ATLS_OK, "7 unused bits, zero"},
+            {LIT("\x81\x02\x00\xff"), ATLS_OK, "no unused bit"},
+            {LIT("\x81\x01\x00"), ATLS_ERR_DECODE, "0 bits"},
+            {LIT("\x81\x00"), ATLS_ERR_DECODE, "no byte at all"},
+            {LIT("\x81\x01\x01"), ATLS_ERR_DECODE, "1 unused bit of none"},
+            {LIT("\x81\x02\x01\xff"), ATLS_ERR_DECODE, "1 unused bit, set"},
+            {LIT("\x81\x02\x07\x81"), ATLS_ERR_DECODE, "7 unused bits, one set"},
+            {LIT("\x81\x02\x08\x00"), ATLS_ERR_DECODE, "8 unused bits"},
+            {LIT("\x81\x02\x00\x07\x05\x00"), ATLS_ERR_DECODE, "then a NULL"},
+            {LIT("\x81\x02\x00\x07\xa0\x07\x30\x05\x06\x03\x2a\x03\x04"), ATLS_ERR_DECODE, "before [0] attributes"},
+            {LIT("\x81\x02\x00\x07\x81\x02\x00\x07"), ATLS_ERR_DECODE, "twice"}};
+        size_t k;
+        for (k = 0; k < sizeof pk / sizeof *pk; k++) {
+            uint8_t d[128], e[40];
+            const uint8_t *ders[1];
+            size_t n, m, lens1[1];
+            atls_identity *id = NULL;
+            memcpy(d, "\x02\x01\x01\x30\x05\x06\x03\x2b\x65\x70", 10), n = 10;
+            m = tlv(e, 0x04, rk.priv, 32), m = tlv(e, 0x04, e, m);
+            memcpy(d + n, e, m), n += m;
+            memcpy(d + n, pk[k].t, pk[k].n), n += pk[k].n;
+            n = tlv(d, 0x30, d, n);
+            ders[0] = root.der, lens1[0] = root.len;
+            CHECK(atls_identity_new_der(&id, ders, lens1, 1, d, n) == pk[k].want, "PKCS#8 version 1, publicKey %s", pk[k].what);
+            atls_identity_free(id);
+        }
+    }
+#undef AKI_SER
+#undef AKI_DIR
+#undef LIT
     /* a self-signed leaf trusted directly */
     {
         atls_trust *t3;
