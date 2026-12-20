@@ -75,6 +75,13 @@ compiler() {
     echo "$cc"
 }
 
+# a compiler for this machine's programs, as compiler() requires of CC: on Windows a MinGW-w64
+# target, never the MSVC-target clang.exe a hosted runner may have on PATH (other headers and CRT)
+is_host_cc() {
+    command -v "$1" >/dev/null 2>&1 || return 1
+    [ "$OS" != windows ] || "$1" -dumpmachine 2>/dev/null | grep -Eq 'mingw|windows-gnu'
+}
+
 is_clang() {
     local defs
     # read whole before matching: no `| grep -q` under pipefail
@@ -214,13 +221,23 @@ other_compiler() {
     cc=$(compiler)
     if is_clang "$cc"; then
         local c
-        for c in gcc cc; do if command -v "$c" >/dev/null 2>&1 && ! is_clang "$c"; then echo "$c"; return 0; fi; done
+        for c in gcc cc; do if is_host_cc "$c" && ! is_clang "$c"; then echo "$c"; return 0; fi; done
     else
-        if command -v clang >/dev/null 2>&1; then echo clang; return 0; fi
+        if is_host_cc clang && is_clang clang; then echo clang; return 0; fi
     fi
     return 1
 }
 
+# a clang for this machine's programs: test_tls under the trapping UBSan
+host_clang() {
+    local c
+    for c in "${CC:-}" clang; do
+        if [ -n "$c" ] && is_host_cc "$c" && is_clang "$c"; then echo "$c"; return 0; fi
+    done
+    return 1
+}
+
+# any clang, whatever its host target: --target=wasm32 -nostdlib needs no host header or CRT
 a_clang() {
     local c
     for c in "${CC:-}" clang; do
@@ -237,11 +254,11 @@ run_tests() {
     build_test "$cc" "build/test_tls$EXE" test/test_tls.c $(size_flags "$cc")
     "./build/test_tls$EXE" --vectors test/vectors --fuzz "$fuzz"
     if [ "${SANITIZE:-1}" != 0 ]; then
-        if clang=$(a_clang) && sanitizer_works "$clang" "${TRAP[@]}"; then
+        if clang=$(host_clang) && sanitizer_works "$clang" "${TRAP[@]}"; then
             build_test "$clang" "build/test_tls_ubsan$EXE" test/test_tls.c "${TRAP[@]}"
             "./build/test_tls_ubsan$EXE" --vectors test/vectors --fuzz "$fuzz" | tail -n 1 | sed 's/^/UBSan (trap): /'
         else
-            echo "test_tls UBSan (trap): skipped (no clang that builds -fsanitize-trap=all)"
+            echo "test_tls UBSan (trap): skipped (no clang for this host that builds -fsanitize-trap=all; on Windows a MinGW-w64 clang)"
         fi
         if [ "$OS" = linux ]; then
             sanitizer_works "$cc" -fsanitize=address,undefined,float-cast-overflow ||
@@ -263,6 +280,8 @@ run_tests() {
         # shellcheck disable=SC2046
         "$occ" "${WARN[@]}" $(CC=$occ target_flags "$occ") $([ "$OS" = windows ] && echo -municode) \
             -o "build/acuens-tls-alt$EXE" "${LIB_SRC[@]}" src/atls_cli.c $(sys_libs) && alt="--cli2 build/acuens-tls-alt$EXE"
+    else
+        echo "acuens-tls-alt: skipped (no other compiler for this host; on Windows a MinGW-w64 one)"
     fi
     # shellcheck disable=SC2086
     "$py" -I test/cli_test.py --cli "$CLI" --work build/cli $alt
